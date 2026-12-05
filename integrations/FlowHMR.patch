@@ -1,0 +1,2077 @@
+diff --git a/docs/inference.md b/docs/inference.md
+index 00547b3..6e47d83 100644
+--- a/docs/inference.md
++++ b/docs/inference.md
+@@ -92,3 +92,104 @@ is installed. Nonzero seeds add `_seed<N>` to the filename.
+ 
+ See [parameters](params.md) for configuration details and
+ [performance](performance.md) for timing and VRAM comparisons.
++
++
++### RGB-only interaction reconstruction
++
++From the shared project directory, pass the source video to the local entry point.
++
++```bash
++scripts/rgb_to_smplh.sh "/path/to/video.mp4"
++```
++
++Each run creates a directory under `outputs/rgb-interaction`. The input is one RGB stream
++containing a visible person. The wrapper sets up the installed MoGe-2, Mask R-CNN,
++SAM2 and MediaPipe assets and runs FlowHMR with RGB interaction enabled. The base CLI
++exposes this mode as `--rgb-interaction`. `--hand-contact-data` selects supplied
++observations, and `--body-only` selects the original motion pipeline.
++
++The pipeline tracks a person, estimates fixed intrinsics, obtains body and finger
++observations from SAM 3D Body, and measures keypoints in hand crops with MediaPipe.
++MoGe-2 estimates depth for each frame. Torso depths set its scale. Background optical
++flow and PnP estimate camera motion. Frames with insufficient correspondences hold
++the last pose and are flagged. Mask R-CNN proposes instances; SAM2 proposes
++unlabelled regions beside hands lacking a nearby detection. Tracks associate masks
++by class and box overlap. Contact requires image proximity, 3D proximity, and
++consecutive observations of the same object at the same hand site. Object depth layers suppress background visible through holes in instance masks.
++Masked depth maps are integrated in the tracked object's frame using a truncated
++signed distance field (TSDF). Anchors close to supported mesh triangles are projected
++onto them. Remaining anchors use the per-frame observed surface. The native fit
++uses both types before the first motion file is written. A frame can have zero
++active sites. An unnamed SAM2 proposal has the label `object`.
++
++| Output | Coordinates and contents |
++|---|---|
++| `flowhmr_latest.npz` (or selected checkpoint name) | Native SMPL-H poses, translations, shape, joints, and estimated contact weights and IDs at 30 fps. `smplh_to_scene` maps fitted native joints into the reconstructed scene per frame. Use `poses_scene`, `trans_scene` and the same `betas` to animate an ordinary SMPL-H model directly in the point-cloud coordinates. |
++| `scene.ply` | Background and fused interaction objects posed together at `scene_snapshot_frame`. |
++| `scene_background.ply` | Visible background sampled on a 5 cm grid, in the first tracked camera's OpenCV coordinate system (metres). |
++| `interaction_surfaces.npz` | Per-frame observed surfaces for selected tracks in scene coordinates. Use `offsets[k:k+2]` for the `xyz_scene` and `rgb` slice at `frame[k]`, `track_id[k]`. Labels correspond to `selected_ids`. |
++| `object_<id>.ply`, `object_poses.npz` | Local-frame coloured surface samples fused on a 1.5 cm grid. Trimmed rigid registration estimates `object_to_scene[track_row, frame-start_frame]`. Missing or rejected poses are NaN. |
++| `object_<id>_mesh.ply` | Coloured triangle mesh in the object frame from registered depth observations. Emitted when the observations support triangulation. |
++| `interaction_preview.mp4` | Input frames with contours and track IDs of selected objects, and estimated active contact anchors in red. |
++
++`scene_to_camera` and `observation_world_to_camera` are per-frame transforms acting
++on homogeneous column vectors. Contact anchors are in camera coordinates. `contact_on_fused_mesh` identifies active sites projected onto the tracked mesh.
++`video_frame_30fps` gives absolute indices on the transcoded timeline. The point clouds
++represent visible surfaces at estimated monocular scale. Fused models assume rigid
++geometry. Occlusion, fast motion, and small or reflective surfaces can cause gaps,
++track switches, and depth errors. Contact residuals measure fit to these estimates.
++
++### Hand and object contact refinement
++
++For a video with registered hand observations, add `--hand-contact-data observations.npz`.
++FlowHMR fits the native SMPL-H upper arm, forearm, wrist and finger rotations in
++memory before the first motion export. The main NPZ and optional FBX use the fitted
++parameters on the selected track's 30 fps timeline. The fit locks the torso,
++root trajectory and shape. When enabled, RGBMocap postprocessing runs before this fit.
++
++The observations are prepared for the original video's frames in OpenCV camera
++coordinates (metres). The tested chair example uses detected hand-crop landmarks
++and visible joints, surface points and contact gaps from the original render scene.
++The bundle contains:
++
++| Key | Contents |
++|---|---|
++| `video_sha256`, `fps`, `K` | Source file digest, observation frame rate and 3 × 3 camera intrinsics |
++| `crop_points` | (frames, 2, 21, 2) original-image pixels; NaN for missing observations |
++| `joints`, `visible` | (frames, 2, 23, 3) camera-space targets and a (frames, 2, 23) visibility mask |
++| `torso` | (frames, 3, 3) pelvis, left shoulder and right shoulder for registration |
++
++Hands are ordered left then right. The 21 landmarks are the wrist followed by
++four points per digit from thumb to pinky. The 23-point array appends the elbow
++and shoulder. Each set of six surface sites follows the same digit order, then palm.
++Use either of these representations for the interacting objects.
++
++* **Registered contact anchors.** Provide `object_anchors` with shape (frames, 2, 6, 3)
++  in camera coordinates and `contact_weights` with shape (frames, 2, 6) in [0, 1].
++  Set the weight to zero during release or missing contact. Inactive anchor
++  coordinates may be NaN. Measured skin-to-surface distances `source_gaps` in
++  metres can replace weights. Existing bundles using `chair_anchors` still work.
++* **Tracked object geometry.** Supply `object_surface_points` with shape
++  (objects, samples, 3) in each object's local metric coordinates and
++  `object_to_camera` with shape (frames, objects, 4, 4), acting on column vectors.
++  Sample the interaction surfaces densely enough to resolve millimetre gaps.
++  Pad unequal point counts with NaN triplets and use an all-NaN pose for an
++  untracked object. The fitter finds the closest surface sample to each digit's
++  visible landmarks and to the palm estimate from the wrist and four MCP joints.
++  It selects the nearest tracked object separately for each hand site and frame.
++  For a known assignment, `contact_object_index` (frames, 2, 6) selects an object
++  by zero-based index, with -1 for no contact. A rigid moving part such as a
++  drawer can have its own surface and pose.
++
++For geometry, the default contact weight uses the landmark-to-sample gap as an
++estimate. Gaps up to 4 mm have full weight, tapering linearly to zero at 8 mm.
++Measured `source_gaps` or explicit `contact_weights` can override this estimate.
++Explicit weights take priority. Untracked surfaces and sites without visible
++probes receive zero weight in geometry mode. These inputs correspond to the
++source video frames and must be supplied by the caller.
++
++The motion NPZ includes the resolved `object_anchors` and `contact_weights`
++at output frame rate. Geometry mode also exports `contact_object_index`.
++`joints_world` contains forward-kinematic joints from the refined SMPL-H pose.
++`observation_world_to_camera` registers the reconstructed torso to the reference
++torso per frame for evaluating contact and projection; it is a fitted transform.
+diff --git a/flowhmr/pipeline/hand_contact.py b/flowhmr/pipeline/hand_contact.py
+new file mode 100644
+index 0000000..4df535c
+--- /dev/null
++++ b/flowhmr/pipeline/hand_contact.py
+@@ -0,0 +1,315 @@
++"""Fit SMPL-H upper limbs to registered hand observations without changing root motion."""
++import hashlib
++
++import numpy as np
++import torch
++
++from flowhmr.core.bodymodels.lbs_function import batch_rigid_transform, batch_rodrigues
++
++# SMPL-H template vertices in thumb, index, middle, ring, pinky order.
++TIP_VERTICES = ((2746, 2319, 2445, 2556, 2673), (6191, 5782, 5905, 6016, 6133))
++MOVING = tuple(range(16, 52))
++
++
++def _surface_contacts(obs, site_shape, assigned):
++    """Find each visible hand site's nearest sample on an eligible object surface."""
++    from scipy.spatial import cKDTree
++
++    clouds = np.asarray(obs["object_surface_points"])
++    poses = np.asarray(obs["object_to_camera"])
++    if clouds.ndim != 3 or clouds.shape[0] == 0 or clouds.shape[2] != 3:
++        raise ValueError("Expected object_surface_points with shape (objects, samples, 3)")
++    if poses.shape != (site_shape[0], len(clouds), 4, 4):
++        raise ValueError("Expected object_to_camera with shape (frames, objects, 4, 4)")
++    if assigned is not None and (assigned >= len(clouds)).any():
++        raise ValueError("contact_object_index exceeds the number of surfaces")
++
++    joints = obs["joints"]
++    visible = obs["visible"].astype(bool)
++    fingers = joints[:, :, 1:21].reshape(*site_shape[:2], 5, 4, 3)
++    finger_visible = visible[:, :, 1:21].reshape(fingers.shape[:-1])
++    # The palm probe lies halfway between the wrist and the four non-thumb MCPs.
++    palm = (joints[:, :, 0] + fingers[:, :, 1:, 0].mean(axis=2)) * .5
++    palm_visible = visible[:, :, 0] & finger_visible[:, :, 1:, 0].all(axis=2)
++    # Query 21 points per hand: four landmarks per finger, then one palm probe.
++    probes = np.concatenate((joints[:, :, 1:21], palm[:, :, None]), axis=2)
++    usable = np.concatenate((visible[:, :, 1:21], palm_visible[:, :, None]), axis=2)
++
++    anchors = np.zeros((*site_shape, 3), dtype=np.float64)
++    gaps = np.full(site_shape, np.inf)
++    owner = np.full(site_shape, -1, dtype=np.int32)
++    for obj, cloud in enumerate(clouds):
++        if not (np.isfinite(cloud).all(axis=-1) | np.isnan(cloud).all(axis=-1)).all():
++            raise ValueError("Surface points must be finite or padded with NaN triplets")
++        cloud = cloud[np.isfinite(cloud).all(axis=-1)]
++        if len(cloud) == 0:
++            raise ValueError("Every object needs at least one surface sample")
++        pose = poses[:, obj]
++        tracked = np.isfinite(pose).all(axis=(1, 2))
++        if not (tracked | np.isnan(pose).all(axis=(1, 2))).all():
++            raise ValueError("Use an all-NaN object pose for an untracked frame")
++        frames = np.flatnonzero(tracked)
++        if not len(frames):
++            continue
++        rotation = pose[frames, :3, :3]
++        if not (np.allclose(pose[frames, 3], [0, 0, 0, 1], atol=1e-5)
++                and np.allclose(rotation.transpose(0, 2, 1) @ rotation, np.eye(3), atol=1e-4)
++                and np.allclose(np.linalg.det(rotation), 1, atol=1e-4)):
++            raise ValueError("object_to_camera must contain rigid object-to-camera transforms")
++        translation = pose[frames, :3, 3]
++        local = np.einsum("fhpi,fij->fhpj", probes[frames] - translation[:, None, None], rotation)
++        dist, idx = cKDTree(cloud).query(local)
++        dist = np.where(usable[frames], dist, np.inf)
++        finger_dist = dist[:, :, :20].reshape(len(frames), 2, 5, 4)
++        best_finger = 4 * np.arange(5) + finger_dist.argmin(axis=-1)
++        palm_index = np.full((len(frames), 2, 1), 20)
++        best = np.concatenate((best_finger, palm_index), axis=-1)
++        nearest = np.take_along_axis(dist, best, axis=-1)
++        take = nearest < gaps[frames]
++        if assigned is not None:
++            take &= assigned[frames] == obj
++        f, hand, site = np.nonzero(take)
++        chosen = idx[f, hand, best[f, hand, site]]
++        frame = frames[f]
++        anchors[frame, hand, site] = np.einsum("nij,nj->ni", rotation[f], cloud[chosen]) + translation[f]
++        gaps[frame, hand, site] = nearest[f, hand, site]
++        owner[frame, hand, site] = obj
++    return anchors, gaps, owner
++
++
++def object_contacts(obs):
++    """Resolve surface observations into camera-space anchors and per-site contact weights."""
++    shape = (len(obs["joints"]), 2, 6)
++    assigned = obs.get("contact_object_index")
++    if assigned is not None and (assigned.shape != shape or assigned.dtype.kind not in "iu" or (assigned < -1).any()):
++        raise ValueError("Expected contact_object_index with integer object IDs or -1 per hand site")
++    direct = "object_anchors" in obs or "chair_anchors" in obs
++    surfaces = "object_surface_points" in obs or "object_to_camera" in obs
++    if direct == surfaces:
++        raise ValueError("Supply either camera-space object_anchors or tracked object surface points")
++    if surfaces:
++        if "object_surface_points" not in obs or "object_to_camera" not in obs:
++            raise ValueError("Tracked surfaces require both object_surface_points and object_to_camera")
++        anchors, geometric_gaps, assigned = _surface_contacts(obs, shape, assigned)
++    else:
++        anchors = np.asarray(obs["object_anchors"] if "object_anchors" in obs else obs["chair_anchors"])
++        if anchors.shape != (*shape, 3):
++            raise ValueError("Expected object_anchors with shape (frames, 2, 6, 3)")
++        geometric_gaps = None
++
++    if "contact_weights" in obs:
++        weights = np.asarray(obs["contact_weights"])
++        if weights.shape != shape or not np.isfinite(weights).all() or ((weights < 0) | (weights > 1)).any():
++            raise ValueError("Expected contact_weights in [0, 1] per frame and hand site")
++    else:
++        gaps = obs.get("source_gaps", geometric_gaps)
++        if gaps is None or gaps.shape != shape or np.isnan(gaps).any() or (gaps < 0).any():
++            raise ValueError("Supply nonnegative source_gaps or contact_weights for each anchor")
++        weights = np.clip((.008 - gaps) / .004, 0, 1)
++    if assigned is not None:
++        weights = np.where(assigned >= 0, weights, 0)
++    active = weights > 0
++    if not np.isfinite(anchors[active]).all():
++        raise ValueError("Active contact anchors must be finite camera-space points")
++    result = {"object_anchors": np.where(active[..., None], anchors, 0), "contact_weights": weights}
++    if assigned is not None:
++        result["contact_object_index"] = np.where(active, assigned, -1)
++    return result
++
++
++def load_observations(path, video):
++    digest = hashlib.sha256()
++    with open(video, "rb") as stream:
++        for block in iter(lambda: stream.read(1024 * 1024), b""):
++            digest.update(block)
++    with np.load(path, allow_pickle=False) as bundle:
++        if str(bundle["video_sha256"]) != digest.hexdigest():
++            raise ValueError("Hand observations belong to a different input video")
++        obs = dict(bundle)
++    count = len(obs["joints"])
++    if count == 0 or not np.isfinite(obs["fps"]) or float(obs["fps"]) <= 0:
++        raise ValueError("Invalid observation frame count or rate")
++    for key, shape in {"joints": (count, 2, 23, 3), "visible": (count, 2, 23),
++                       "crop_points": (count, 2, 21, 2), "torso": (count, 3, 3), "K": (3, 3)}.items():
++        if obs[key].shape != shape or (key != "crop_points" and not np.isfinite(obs[key]).all()):
++            raise ValueError(f"Invalid hand observation field: {key}")
++    if (obs["joints"][..., 2] <= 0).any() or (obs["K"].diagonal() <= 0).any():
++        raise ValueError("Expected positive camera-space depths and focal lengths")
++    contacts = object_contacts(obs)
++    for key in ("chair_anchors", "object_to_camera", "object_surface_points", "source_gaps"):
++        obs.pop(key, None)
++    return {**obs, **contacts}
++
++
++def torso_alignment(native, reference):
++    """Per-frame rigid registration from exported world to the observation camera."""
++    def axes(points):
++        across = torch.nn.functional.normalize(points[:, 1] - points[:, 2], dim=-1)
++        up = points[:, 1:].mean(1) - points[:, 0]
++        forward = torch.nn.functional.normalize(torch.cross(across, up, dim=-1), dim=-1)
++        return torch.stack((across, torch.cross(forward, across, dim=-1), forward), dim=-1)
++
++    rotation = axes(reference) @ axes(native).transpose(1, 2)
++    offset = reference[:, 1:].mean(1) - (rotation @ native[:, 1:].mean(1).unsqueeze(-1)).squeeze(-1)
++    return rotation, offset
++
++
++def add_scene_parameters(motion):
++    """Express native SMPL-H in the scene frame, rotating about its shaped pelvis."""
++    from scipy.spatial.transform import Rotation
++
++    transform = motion["smplh_to_scene"]
++    rot, offset = transform[:, :3, :3], transform[:, :3, 3]
++    poses = motion["poses"].copy()
++    poses[:, 0] = (Rotation.from_matrix(rot) * Rotation.from_rotvec(poses[:, 0])).as_rotvec()
++    pelvis = motion["joints_world"][:, 0]
++    rest_pelvis = pelvis - motion["trans"]
++    motion["poses_scene"] = poses
++    motion["trans_scene"] = np.einsum("fij,fj->fi", rot, pelvis) + offset - rest_pelvis
++
++
++@torch.enable_grad()
++def refine_hands(motion, observations, track_range, model):
++    """Fit native SMPL-H axis-angle parameters in memory, in the output world frame."""
++    start, end = track_range
++    frames = len(motion["poses"])
++    rate = float(motion["mocap_framerate"])
++    if end - start + 1 != frames:
++        raise ValueError("Motion and selected track have different lengths")
++    time = (np.arange(start, end + 1) - observations.get("start_frame", 0)) * float(observations["fps"]) / rate
++    if time[0] < 0 or time[-1] >= len(observations["joints"]):
++        raise ValueError("Selected track extends beyond the hand observation sequence")
++    index = np.minimum(np.floor(time + .5).astype(int), len(observations["joints"]) - 1)
++    device = model.v_template.device
++
++    def tensor(value):
++        return torch.as_tensor(value, device=device, dtype=torch.float32)
++
++    target = tensor(observations["joints"][index])
++    visible = tensor(observations["visible"][index])
++    crop = tensor(observations["crop_points"][index])
++    contacts = object_contacts(observations)
++    anchors = tensor(contacts["object_anchors"][index]).reshape(frames, 12, 3)
++    contact = tensor(contacts["contact_weights"][index]).reshape(frames, 12)
++    intrinsics = tensor(observations["K"])
++    def project(points):
++        return points[..., :2] / points[..., 2:].clamp_min(.001) * intrinsics.diag()[:2] + intrinsics[:2, 2]
++
++    target_uv = project(target)
++    crop_ok = torch.isfinite(crop).all(-1)
++    crop = torch.where(crop_ok[..., None], crop, target_uv[:, :, :21])
++    crop_weight = crop_ok * (.3 + .7 * visible[:, :, :21])
++    crop_weight *= (1.4 - (crop - target_uv[:, :, :21]).norm(dim=-1) / 60).clamp(.1, 1)
++    weights = tensor([1.4, *([.65, .85, 1., 1.5] * 5), 1.2, 0.]) * (.6 + .4 * visible)
++
++    base = tensor(motion["poses"])
++    trans = tensor(motion["trans"])
++    beta = tensor(motion["betas"]).reshape(-1)
++    shaped = model.v_template + model.shapedirs[..., :len(beta)] @ beta
++    rest = (model.J_regressor @ shaped).expand(frames, -1, -1)
++    dominant = model.lbs_weights.argmax(-1)
++    chains, groups = [], []
++    for side in range(2):
++        fingers = []
++        for digit in (4, 0, 1, 3, 2):
++            first = 22 + 15 * side + digit * 3
++            fingers.extend(range(first, first + 3))
++            groups.append(torch.where((dominant >= first) & (dominant < first + 3))[0])
++        chains.append(fingers)
++        wrist = 20 + side
++        groups.append(torch.where((dominant == wrist) & ((shaped - rest[0, wrist]).norm(dim=-1) < .13))[0])
++    tips = torch.tensor(TIP_VERTICES, device=device)
++    use = torch.cat([tips.flatten(), *groups]).unique()
++    groups = [torch.searchsorted(use, group) for group in groups]
++    tips = torch.searchsorted(use, tips)
++    # Match FlowHMR's native SMPLMesh, which disables pose blend shapes.
++    hand_skin = model.lbs_weights[use]
++    hand_rest = shaped[use]
++    delta = torch.nn.Parameter(torch.zeros_like(base[:, MOVING]))
++    def forward():
++        pose = torch.cat([base[:, :16], base[:, MOVING] + delta], dim=1)
++        rotation = batch_rodrigues(pose.reshape(-1, 3)).reshape(frames, 52, 3, 3)
++        joints, transform = batch_rigid_transform(rotation, rest, model.parents)
++        skin = (hand_skin @ transform.reshape(frames, 52, 16)).reshape(frames, -1, 4, 4)
++        vertices = (skin[..., :3, :3] @ hand_rest[..., None]).squeeze(-1) + skin[..., :3, 3]
++        return pose, joints + trans[:, None], vertices + trans[:, None]
++
++    with torch.no_grad():
++        _, native, _ = forward()
++        rot, offset = torso_alignment(native[:, [0, 16, 17]], tensor(observations["torso"][index]))
++    def residuals(joints, verts):
++        camera = joints @ rot.transpose(1, 2) + offset[:, None]
++        surface = verts @ rot.transpose(1, 2) + offset[:, None]
++        hands = []
++        for side, chain in enumerate(chains):
++            fingers = torch.cat([camera[:, chain].reshape(frames, 5, 3, 3),
++                                 surface[:, tips[side], None]], dim=2).reshape(frames, 20, 3)
++            hands.append(torch.cat([camera[:, 20+side, None], fingers,
++                                    camera[:, 18+side, None], camera[:, 16+side, None]], dim=1))
++        points = torch.stack(hands, dim=1)
++        distances = torch.stack([(surface[:, group] - anchors[:, i, None]).norm(dim=-1).amin(-1)
++                                 for i, group in enumerate(groups)], dim=1)
++        return points, project(points), distances
++
++    def robust(residual):
++        return (residual.square() + 1).sqrt() - 1
++
++    optimizer = torch.optim.Adam([delta], lr=.035)
++    for step in range(381):
++        pose, joints, verts = forward()
++        points, uv, distance = residuals(joints, verts)
++        reproj = robust((uv - target_uv) / 10).mean(-1)
++        crops = robust((uv[:, :, :21] - crop) / 10).mean(-1)
++        spatial = robust((points - target) / .013).mean(-1)
++        loss = ((2 * reproj + 1.2 * spatial) * weights).mean() + .65 * (crops * crop_weight).mean()
++        loss = loss + .2 * delta[:, :6].square().mean() + .06 * delta[:, 6:].square().mean()
++        if frames > 2:
++            loss = loss + .16 * robust(pose[:, MOVING].diff(n=2, dim=0) / .04).mean()
++        if step >= 65:
++            loss = loss + .55 * (robust(distance / .004) * contact).sum() / contact.sum().clamp_min(1)
++        if step == 0:
++            before = (uv.detach(), distance.detach())
++        optimizer.zero_grad()
++        loss.backward()
++        optimizer.step()
++        if step in (140, 265, 330):
++            optimizer.param_groups[0]["lr"] *= .45
++
++    with torch.no_grad():
++        pose, world, verts = forward()
++        _, uv, distance = residuals(world, verts)
++        motion["poses"] = pose.cpu().numpy()
++        motion["joints_world"] = world.cpu().numpy()
++        # FlowHMR's auxiliary coordinates precede its 180-degree export rotation.
++        # Express the refined limb positions in that same pelvis-relative basis.
++        relative = (world[:, 18:] - world[:, :1]) * tensor([-1, 1, -1])
++        if "local_joints_positions" in motion:
++            local = motion["local_joints_positions"].copy()
++            local[:, 18:] = local[:, :1] + relative.cpu().numpy()
++            motion["local_joints_positions"] = local
++        registration = torch.eye(4, device=device).repeat(frames, 1, 1)
++        registration[:, :3, :3], registration[:, :3, 3] = rot, offset
++        motion["observation_world_to_camera"] = registration.cpu().numpy()
++        motion["observation_K"] = observations["K"]
++        motion["observation_frame_index"] = index
++        if "scene_to_camera" in observations:
++            rt = observations["scene_to_camera"][index]
++            motion["scene_to_camera"] = rt
++            motion["smplh_to_scene"] = np.linalg.inv(rt) @ motion["observation_world_to_camera"]
++            motion["camera_tracking_valid"] = observations["camera_tracking_valid"][index]
++            motion["video_frame_30fps"] = np.arange(start, end + 1)
++            add_scene_parameters(motion)
++            if "contact_on_fused_mesh" in observations:
++                motion["contact_on_fused_mesh"] = observations["contact_on_fused_mesh"][index]
++
++        motion.update({key: values[index] for key, values in contacts.items()})
++        for label, pred, gap in (("before", *before), ("after", uv, distance)):
++            error = (pred[:, :, :21] - crop).norm(dim=-1)[crop_weight > .5]
++            active_gap = gap[contact > .75]
++            if error.numel():
++                motion[f"crop_median_px_{label}"] = error.median().item()
++            if active_gap.numel():
++                motion[f"contact_anchor_median_mm_{label}"] = active_gap.median().item() * 1000
++    if not np.isfinite(motion["joints_world"]).all():
++        raise ValueError("Non-finite refined SMPL-H motion")
++    return motion
+diff --git a/flowhmr/pipeline/rgb_hand_crops.py b/flowhmr/pipeline/rgb_hand_crops.py
+new file mode 100644
+index 0000000..bacb70c
+--- /dev/null
++++ b/flowhmr/pipeline/rgb_hand_crops.py
+@@ -0,0 +1,43 @@
++"""MediaPipe worker. Its protobuf runtime is isolated from FlowHMR."""
++import sys
++
++import cv2
++import mediapipe as mp
++import numpy as np
++from mediapipe.tasks.python import BaseOptions, vision
++
++
++def measure(video, start, predictions, model):
++    result = np.full_like(predictions, np.nan)
++    cap = cv2.VideoCapture(video)
++    cap.set(cv2.CAP_PROP_POS_FRAMES, start)
++    options = vision.HandLandmarkerOptions(base_options=BaseOptions(model_asset_path=model), num_hands=2,
++                                           min_hand_detection_confidence=.22, min_hand_presence_confidence=.32)
++    try:
++        with vision.HandLandmarker.create_from_options(options) as detector:
++            for frame, hands in enumerate(predictions):
++                ok, image = cap.read()
++                if not ok:
++                    raise ValueError(f"Video ended at hand-crop frame {start + frame}")
++                for side, hand in enumerate(hands):
++                    span = max(np.ptp(hand, axis=0)) * 2.5
++                    if span < 12:
++                        continue
++                    center = (hand.min(axis=0) + hand.max(axis=0)) / 2
++                    affine = np.c_[np.eye(2) * (256 / span), 128 - center * (256 / span)]
++                    crop = cv2.cvtColor(cv2.warpAffine(image, affine, (256, 256)), cv2.COLOR_BGR2RGB)
++                    output = detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
++                    candidates = [(np.array([(p.x, p.y) for p in pose]) - .5) * span + center
++                                  for pose in output.hand_landmarks]
++                    if candidates:
++                        errors = [np.median(np.linalg.norm(uv - hand, axis=1)) for uv in candidates]
++                        if min(errors) < .20 * span:
++                            result[frame, side] = candidates[np.argmin(errors)]
++    finally:
++        cap.release()
++    return result
++
++
++if __name__ == "__main__":
++    video, start, predictions, model, destination = sys.argv[1:]
++    np.save(destination, measure(video, int(start), np.load(predictions), model))
+diff --git a/flowhmr/pipeline/rgb_interaction.py b/flowhmr/pipeline/rgb_interaction.py
+new file mode 100644
+index 0000000..f556b3a
+--- /dev/null
++++ b/flowhmr/pipeline/rgb_interaction.py
+@@ -0,0 +1,420 @@
++"""Reconstruct visible interaction surfaces from an unannotated monocular video."""
++import os
++from pathlib import Path
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++
++import cv2
++import numpy as np
++from scipy.optimize import linear_sum_assignment
++from scipy.spatial import cKDTree
++import torch
++import torchvision as tv
++
++from flowhmr.utils.runtime_camera_backends import _sample_video
++from .rgb_object_fusion import fuse_tracks, write_cloud
++from .rgb_object_mesh import mesh_contacts
++
++DIGITS = ("thumb", "index", "middle", "ring", "pinky")
++
++
++def _models(device):
++    from moge.model.v2 import MoGeModel
++
++    depth = MoGeModel.from_pretrained(os.environ["FLOWHMR_MOGE_WEIGHTS"]).to(device).eval()
++    masks = tv.models.detection.maskrcnn_resnet50_fpn_v2(weights=None, weights_backbone=None)
++    masks.load_state_dict(torch.load(os.environ["FLOWHMR_MASK_WEIGHTS"], weights_only=True, map_location="cpu"))
++    return depth, masks.eval().to(device)
++
++
++def _image(frame, device):
++    h, w = frame.shape[:2]
++    scale = min(1., 960 / max(h, w))
++    rgb = cv2.cvtColor(cv2.resize(frame, (round(w * scale), round(h * scale)),
++                                  interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
++    return rgb, torch.from_numpy(rgb).to(device).permute(2, 0, 1).float().div_(255)
++
++
++def _body(video, start, boxes, K, extractor):
++    from sam_3d_body.metadata.mhr70 import mhr_names
++    indices = []
++    for side in ("left", "right"):
++        names = [f"{side}-wrist"]
++        for digit in DIGITS:
++            names.extend(f"{side}-{digit}-{part}" for part in ("third-joint", "second-joint", "first-joint", "tip"))
++        names.extend((f"{side}-elbow", f"{side}-shoulder"))
++        indices.append([mhr_names.index(name) for name in names])
++    tokens, hands, pixels, torso = [], [], [], []
++    for i, frame in enumerate(_sample_video(video, start, range(len(boxes)))):
++        token, people = extractor.extract_frame(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), bboxes=boxes[i:i+1],
++                                              cam_int=torch.from_numpy(K)[None])
++        if not people:
++            raise ValueError(f"Missing selected body at video frame {start+i}")
++        body = people[0]
++        xyz = body["pred_keypoints_3d"] + body["pred_cam_t"]
++        tokens.append(token)
++        hands.append(xyz[indices])
++        pixels.append(body["pred_keypoints_2d"][indices][:, :21])
++        torso.append([xyz[[9, 10]].mean(axis=0), xyz[5], xyz[6]])
++    with TemporaryDirectory() as tmp:
++        pred, dest = Path(tmp) / "pred.npy", Path(tmp) / "crops.npy"
++        np.save(pred, pixels)
++        env = os.environ.copy()
++        env.pop("PYTHONPATH", None)
++        subprocess.run([os.environ["FLOWHMR_HAND_PYTHON"], Path(__file__).with_name("rgb_hand_crops.py"),
++                        video, str(start), pred, os.environ["FLOWHMR_HAND_MODEL"], dest], env=env, check=True)
++        crops = np.load(dest)
++    return torch.stack(tokens), np.asarray(hands), np.asarray(torso), crops
++
++
++def _project(xyz, K):
++    return xyz[..., :2] / np.maximum(xyz[..., 2:], .001) * K.diagonal()[:2] + K[:2, 2]
++
++
++def _segments(detector, image):
++    out = detector([image])[0]
++    categories = tv.models.detection.MaskRCNN_ResNet50_FPN_V2_Weights.DEFAULT.meta["categories"]
++    masks = []
++    person = np.zeros(tuple(image.shape[-2:]), bool)
++    keep = out["scores"] >= .45
++    for mask, label in zip(out["masks"][keep, 0].cpu().numpy(), out["labels"][keep].tolist()):
++        mask = mask > .5
++        if label == 1:
++            person |= mask
++        elif mask.sum() >= 12:
++            masks.append((categories[label], mask))
++    return person, masks
++
++
++class HandProposals:
++    """Class-agnostic SAM2 masks prompted beside uncovered hands."""
++    def __init__(self, device):
++        self.device = device
++        self.predictor = None
++
++    def add(self, rgb, pixels, person, segments):
++        coverage = person.copy()
++        covered = np.zeros_like(person)
++        for _, mask in segments:
++            covered |= mask
++        coverage |= covered
++        near = cv2.distanceTransform((~covered).astype('uint8'), cv2.DIST_L2, 5)
++        h, w = person.shape
++        prompts = []
++        for hand in pixels:
++            xy = np.rint(hand).astype(int)
++            xy = xy[(xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)]
++            if not len(xy):
++                continue
++            radius = np.clip(np.ptp(xy, axis=0).max() * .65, 4, 25)
++            if near[xy[:, 1], xy[:, 0]].min() < radius:
++                continue
++            center = xy.mean(axis=0)
++            for dx, dy in ((0, 1), (-1, 0), (1, 0), (0, -1)):
++                x, y = np.rint(center + radius * np.array([dx, dy])).astype(int)
++                if 0 <= x < w and 0 <= y < h and not coverage[y, x]:
++                    prompts.append([x, y])
++        if not prompts:
++            return
++        if self.predictor is None:
++            from sam2.build_sam import build_sam2
++            from sam2.sam2_image_predictor import SAM2ImagePredictor
++            model = build_sam2("configs/sam2.1/sam2.1_hiera_l.yaml", os.environ["FLOWHMR_SAM2_WEIGHTS"],
++                               device=self.device)
++            self.predictor = SAM2ImagePredictor(model)
++        self.predictor.set_image(rgb)
++        for prompt in prompts:
++            masks, scores, _ = self.predictor.predict(point_coords=np.asarray([prompt]), point_labels=np.ones(1))
++            for i in np.argsort(-scores):
++                mask = masks[i].astype(bool)
++                area = mask.sum()
++                if (scores[i] >= .78 and 20 <= area <= .32 * h * w and
++                        (mask & coverage).sum() < .35 * area):
++                    segments.append(("object", mask))
++                    coverage |= mask
++                    break
++
++
++def _associate(detections, tracks, frame):
++    """One-to-one association by image overlap with a short occlusion allowance."""
++    candidates = [i for i, (last, _, _) in tracks.items() if frame - last <= 6]
++    boxes = []
++    for _, mask in detections:
++        y, x = np.nonzero(mask)
++        boxes.append(np.array([x.min(), y.min(), x.max()+1, y.max()+1]))
++    scores = np.zeros((len(detections), len(candidates)))
++    for row, ((label, _), box) in enumerate(zip(detections, boxes)):
++        for col, key in enumerate(candidates):
++            _, previous, category = tracks[key]
++            if category != label:
++                continue
++            overlap = np.maximum(0, np.minimum(previous[2:], box[2:]) - np.maximum(previous[:2], box[:2])).prod()
++            scores[row, col] = overlap / ((box[2:]-box[:2]).prod() + (previous[2:]-previous[:2]).prod() - overlap)
++    ids = {}
++    rows, cols = linear_sum_assignment(-scores)
++    for row, col in zip(rows, cols):
++        if scores[row, col] >= .18:
++            ids[row] = candidates[col]
++    for i, ((label, _), box) in enumerate(zip(detections, boxes)):
++        if i not in ids:
++            ids[i] = max(tracks, default=-1) + 1
++        tracks[ids[i]] = (frame, box, label)
++    return [ids[i] for i in range(len(boxes))]
++
++
++def _camera_step(prev, gray, static_mask, K):
++    pose = np.eye(4)
++    if prev is None:
++        return pose, True
++    image, xyz, allowed = prev
++    points = cv2.goodFeaturesToTrack(image, 1600, .01, 6, mask=allowed.astype('uint8'))
++    if points is None or len(points) < 12:
++        return pose, False
++    new, ok, _ = cv2.calcOpticalFlowPyrLK(image, gray, points, None)
++    old = points.reshape(-1, 2).round().astype(int)
++    new = new.reshape(-1, 2)
++    h, w = gray.shape
++    xi = np.clip(np.rint(new[:, 0]).astype(int), 0, w-1)
++    yi = np.clip(np.rint(new[:, 1]).astype(int), 0, h-1)
++    obj = xyz[old[:, 1], old[:, 0]]
++    keep = ok.ravel().astype(bool) & static_mask[yi, xi] & np.isfinite(obj).all(axis=1)
++    if keep.sum() < 12:
++        return pose, False
++    # Suppress subpixel jitter on locked-off shots.
++    if np.quantile(np.linalg.norm(new[keep] - points.reshape(-1, 2)[keep], axis=1), .8) < .4:
++        return pose, True
++    success, r, t, inliers = cv2.solvePnPRansac(obj[keep], new[keep], K, None, reprojectionError=2.,
++                                                iterationsCount=150, flags=cv2.SOLVEPNP_EPNP)
++    if not success or inliers is None or len(inliers) < max(12, .35 * keep.sum()):
++        return pose, False
++    pose[:3, :3], pose[:3, 3] = cv2.Rodrigues(r)[0], t.ravel()
++    return pose, True
++
++
++def _hand_sites(hands, pixels, visible):
++    # Distal knuckles and fingertips plus a probe at the centre of the palm.
++    fingers = hands[:, 1:21].reshape(2, 5, 4, 3)[:, :, 1:]
++    uv = pixels[:, 1:21].reshape(2, 5, 4, 2)[:, :, 1:]
++    ok = visible[:, 1:21].reshape(2, 5, 4)[:, :, 1:]
++    base = [5, 9, 13, 17]
++    palm = (hands[:, 0] + hands[:, base].mean(axis=1)) * .5
++    palm_uv = (pixels[:, 0] + pixels[:, base].mean(axis=1)) * .5
++    palm_ok = visible[:, 0] & visible[:, base].all(axis=1)
++    return (np.concatenate([fingers, np.tile(palm[:, None, None], (1, 1, 3, 1))], axis=1),
++            np.concatenate([uv, np.tile(palm_uv[:, None, None], (1, 1, 3, 1))], axis=1),
++            np.concatenate([ok, np.tile(palm_ok[:, None, None], (1, 1, 3))], axis=1))
++
++
++def _surface_evidence(xyz, rgb, mask, probes, uv, visible, span):
++    y, x = np.nonzero(mask & np.isfinite(xyz).all(axis=-1))
++    if not len(x):
++        return None
++    # A silhouette mask can include background behind holes or transparent parts.
++    # Keep the supported depth layer, allowing depth variation across the object.
++    depths = xyz[y, x, 2]
++    median = np.median(depths)
++    mad = np.median(np.abs(depths - median))
++    lower, upper = np.quantile(depths, [.10, .90])
++    width = max(.015, .004 * median)
++    bins = np.arange(lower, upper + 2 * width, width)
++    counts, edges = np.histogram(depths, bins=bins)
++    peak = counts.argmax()
++    layer = (edges[peak] + edges[peak+1]) / 2
++    tol = max(.05, .015 * median, 3.5 * mad)
++    keep = np.abs(depths - layer) <= tol
++    if not keep.any():
++        return None
++    y, x = y[keep], x[keep]
++    # Preserve surface samples used as anchors in the exported reconstruction.
++    step = max(1, int(np.ceil(len(x) / 8000)))
++    y, x = y[::step], x[::step]
++    cloud = xyz[y, x]
++    image_points = np.column_stack((x, y))
++    # Examine a local image neighborhood; choose a surface close in both image and depth.
++    _, indices = cKDTree(image_points).query(uv, k=list(range(1, min(16, len(x))+1)))
++    samples = cloud[indices]
++    pixel_gap = np.linalg.norm(image_points[indices] - uv[..., None, :], axis=-1)
++    spatial = np.linalg.norm(samples - probes[..., None, :], axis=-1)
++    pixel_tol = np.clip(span * .48, 3., 18.)[:, None, None, None]
++    spatial_tol = np.clip(.045 * probes[..., 2:], .045, .24)
++    cost = np.maximum(pixel_gap / pixel_tol, spatial / spatial_tol)
++    cost = np.where(visible[..., None], cost, np.inf).reshape(2, 6, -1)
++    best = cost.argmin(axis=-1)[..., None]
++    error = np.take_along_axis(cost, best, axis=-1)[..., 0]
++    chosen = np.take_along_axis(indices.reshape(2, 6, -1), best, axis=-1)[..., 0]
++    return cloud, rgb[y, x], cloud[chosen], np.clip(1 - error, 0, 1)
++
++
++def _to_scene(cloud, pose):
++    return ((cloud - pose[:3, 3]) @ pose[:3, :3]).astype('f')
++
++
++def _save_scene(folder, backgrounds, surfaces, selected, tracks, poses, start):
++    background = []
++    for xyz, rgb, ids in backgrounds:
++        keep = ~np.isin(ids, selected)
++        background.append(np.column_stack((xyz[keep], rgb[keep])))
++    merged = np.concatenate(background)
++    if len(merged):
++        _, keep = np.unique(np.floor(merged[:, :3] / .05).astype(np.int64), axis=0, return_index=True)
++        merged = merged[keep]
++    write_cloud(folder / "scene_background.ply", merged[:, :3], merged[:, 3:])
++    clouds, colors, frames, owners, offsets = [], [], [], [], [0]
++    for frame, observations in enumerate(surfaces):
++        for obj, cloud, rgb in observations:
++            if obj in selected:
++                clouds.append(_to_scene(cloud, poses[frame]))
++                colors.append(rgb)
++                owners.append(obj)
++                frames.append(frame + start)
++                offsets.append(offsets[-1] + len(cloud))
++    np.savez_compressed(folder / "interaction_surfaces.npz",
++                        xyz_scene=np.concatenate(clouds) if clouds else np.empty((0, 3), 'f'),
++                        rgb=np.concatenate(colors) if colors else np.empty((0, 3), 'uint8'),
++                        frame=np.asarray(frames, dtype=int), track_id=np.asarray(owners, dtype=int),
++                        offsets=np.asarray(offsets), selected_ids=selected,
++                        labels=np.asarray([tracks[i][2] for i in selected], dtype='U64'),
++                        scene_to_camera=poses, start_frame=start)
++    return merged
++
++
++def _sustained_contact(weights, owners):
++    # A single accidental near miss should not create a constraint.
++    active = (owners >= 0) & (weights > .08)
++    pair = active[:-1] & active[1:] & (owners[:-1] == owners[1:])
++    sustained = np.zeros_like(active)
++    sustained[:-1] |= pair
++    sustained[1:] |= pair
++    return np.where(sustained, weights, 0), np.where(sustained, owners, -1)
++
++
++@torch.inference_mode()
++def reconstruct_interaction(video, boxes, start, extractor, device, folder, static_camera=False):
++    depth_model, segmenter = _models(device)
++    frame = next(_sample_video(video, start, [0]))
++    h, w = frame.shape[:2]
++    rgb, image = _image(frame, device)
++    small_h, small_w = rgb.shape[:2]
++    calibrated = depth_model.infer(image, num_tokens=1200)
++    K = calibrated["intrinsics"].cpu().numpy() * np.array([[w], [h], [1]], dtype='f')
++    if not np.isfinite(K).all() or np.any(K.diagonal() <= 0):
++        raise ValueError("Could not estimate camera intrinsics from RGB")
++    scaled_K = K * np.array([[small_w/w], [small_h/h], [1]], dtype='f')
++    fov = float(np.rad2deg(2 * np.arctan(small_w / (2 * scaled_K[0, 0]))))
++    print(f"  [rgb] Measuring body and hands across {len(boxes)} frames", flush=True)
++    tokens, hands, torsos, crops = _body(video, start, boxes, K, extractor)
++    pixels = np.where(np.isfinite(crops), crops, _project(hands[:, :, :21], K))
++    points = pixels * np.array([small_w/w, small_h/h])
++    tracks, surfaces, backgrounds = {}, [], []
++    proposals = HandProposals(device)
++    poses, camera_ok, visible = [], [], []
++    weights = np.zeros((len(boxes), 2, 6), 'f')
++    anchors = np.zeros((*weights.shape, 3), 'f')
++    owners = np.full(weights.shape, -1, dtype=int)
++    y, x = np.mgrid[:small_h, :small_w].astype('f')
++    rays = np.stack([(x-scaled_K[0, 2])/scaled_K[0, 0], (y-scaled_K[1, 2])/scaled_K[1, 1],
++                     np.ones_like(x)], axis=-1)
++    prev, last_scale = None, 1.
++    preview_frames = []
++    for i, frame in enumerate(_sample_video(video, start, range(len(boxes)))):
++        rgb, image = _image(frame, device)
++        depth = depth_model.infer(image, num_tokens=1200, fov_x=fov)["depth"].cpu().numpy()
++        person, segments = _segments(segmenter, image)
++        # Match metric depth to the SAM body using torso observations on the person mask.
++        uv = _project(torsos[i], scaled_K).round().astype(int)
++        ratios = []
++        for (u, v), ref in zip(uv, torsos[i, :, 2]):
++            if 2 <= u < small_w-2 and 2 <= v < small_h-2:
++                roi = np.s_[v-2:v+3, u-2:u+3]
++                z = depth[roi]
++                valid = np.isfinite(z) & (z > .05) & person[roi]
++                if valid.any():
++                    ratios.append(ref / np.median(z[valid]))
++        if ratios:
++            last_scale = float(np.clip(np.median(ratios), .35, 3.))
++        z = depth * last_scale
++        z[(z <= .05) | (z > 80)] = np.nan
++        xyz = rays * z[..., None]
++        probes_uv = points[i]
++        inside = ((probes_uv[..., 0] >= 0) & (probes_uv[..., 0] < small_w) &
++                  (probes_uv[..., 1] >= 0) & (probes_uv[..., 1] < small_h))
++        xi = np.clip(probes_uv[..., 0].round().astype(int), 0, small_w-1)
++        yi = np.clip(probes_uv[..., 1].round().astype(int), 0, small_h-1)
++        # Depth and independent crop detections provide evidence of hand visibility.
++        observed = z[yi, xi]
++        seen = inside & (np.isfinite(crops[i, ..., 0]) |
++                         (np.isfinite(observed) & (abs(observed - hands[i, :, :21, 2]) <
++                                                   .07 * hands[i, :, :21, 2])))
++        visible.append(np.pad(seen, ((0, 0), (0, 2)), constant_values=True))
++        proposals.add(rgb, probes_uv, person, segments)
++        ids = _associate(segments, tracks, i)
++        site, site_uv, usable = _hand_sites(hands[i], probes_uv, seen)
++        # Crop detections improve the image rays while retaining body-model depth.
++        site[..., :2] = (site_uv-scaled_K[:2, 2]) / scaled_K.diagonal()[:2] * site[..., 2:]
++        span = np.ptp(probes_uv, axis=1).max(axis=-1)
++        labels = np.full(person.shape, -1, np.int32)
++        current = []
++        static = ~person
++        for obj, (_, mask) in zip(ids, segments):
++            mask = mask & ~person
++            labels[mask] = obj
++            evidence = _surface_evidence(xyz, rgb, mask, site, site_uv, usable, span)
++            if evidence is None:
++                continue
++            cloud, color, anchor, score = evidence
++            current.append((obj, cloud, color))
++            if score.max() > .08:
++                static &= ~mask
++            better = score > weights[i]
++            anchors[i, better] = anchor[better]
++            weights[i, better] = score[better]
++            owners[i, better] = obj
++        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
++        rt, ok = (np.eye(4), True) if static_camera else _camera_step(prev, gray, static, scaled_K)
++        pose = rt @ poses[-1] if poses else rt
++        poses.append(pose)
++        camera_ok.append(ok)
++        prev = (gray, xyz, static)
++        surfaces.append(current)
++        if i % 10 == 0:
++            sl = np.s_[::6, ::6]
++            good = ~person[sl] & np.isfinite(xyz[sl]).all(axis=-1)
++            backgrounds.append((_to_scene(xyz[sl][good], pose), rgb[sl][good], labels[sl][good]))
++        if i % 3 == 0:
++            preview_frames.append((i, cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))[1],
++                                   [(obj, cv2.findContours(mask.astype('uint8'), cv2.RETR_EXTERNAL,
++                                     cv2.CHAIN_APPROX_SIMPLE)[0]) for obj, (_, mask) in zip(ids, segments)]))
++        if i % 30 == 0:
++            print(f"  [rgb] Reconstructed surfaces {i+1}/{len(boxes)}", flush=True)
++    poses = np.asarray(poses, dtype='f')
++    weights, owners = _sustained_contact(weights, owners)
++    anchors[weights == 0] = 0
++    selected = np.unique(owners[owners >= 0])
++    folder = Path(folder)
++    background = _save_scene(folder, backgrounds, surfaces, selected, tracks, poses, start)
++    fuse_tracks(folder / "interaction_surfaces.npz", background=background)
++    snapped = mesh_contacts(folder, surfaces, selected, poses, scaled_K, (small_h, small_w), owners, anchors)
++    writer = cv2.VideoWriter(str(folder / "interaction_preview.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
++                             10, (small_w, small_h))
++    if not writer.isOpened():
++        raise OSError("Cannot create RGB interaction preview")
++    try:
++        for i, encoded, contours in preview_frames:
++            bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
++            for obj, contour in contours:
++                if obj in selected and contour:
++                    cv2.drawContours(bgr, contour, -1, (40, 220, 255), 1)
++                    x, y, _, _ = cv2.boundingRect(max(contour, key=cv2.contourArea))
++                    cv2.putText(bgr, f"{tracks[obj][2]} #{obj}", (x, max(15, y)), 0, .55, (40, 220, 255), 2)
++            for u, v in _project(anchors[i][weights[i] > 0], scaled_K).round().astype(int):
++                cv2.circle(bgr, (u, v), 3, (0, 80, 255), -1)
++            writer.write(bgr)
++    finally:
++        writer.release()
++    obs = dict(joints=hands, visible=np.asarray(visible), crop_points=crops, torso=torsos, fps=30.,
++               K=K, start_frame=start, object_anchors=anchors, contact_weights=weights,
++               contact_object_index=owners, contact_on_fused_mesh=snapped, scene_to_camera=poses, camera_tracking_valid=np.asarray(camera_ok))
++    print(f"  [rgb] Selected {[(int(k), tracks[k][2]) for k in selected]}, "
++          f"{(weights > 0).any(axis=(1,2)).sum()}/{len(boxes)} frames with estimated contact", flush=True)
++    return tokens, obs
+diff --git a/flowhmr/pipeline/rgb_object_fusion.py b/flowhmr/pipeline/rgb_object_fusion.py
+new file mode 100644
+index 0000000..141f5a0
+--- /dev/null
++++ b/flowhmr/pipeline/rgb_object_fusion.py
+@@ -0,0 +1,115 @@
++"""Fuse registered RGB surface samples for rigid interaction-object tracks."""
++from pathlib import Path
++
++import numpy as np
++from plyfile import PlyData, PlyElement
++from scipy.spatial import cKDTree
++
++
++def write_cloud(path, xyz, colors):
++    vertices = np.empty(len(xyz), dtype=[(n, "f4") for n in ("x", "y", "z")] +
++                        [(n, "u1") for n in ("red", "green", "blue")])
++    for i, name in enumerate(("x", "y", "z")):
++        vertices[name] = xyz[:, i]
++    for i, name in enumerate(("red", "green", "blue")):
++        vertices[name] = colors[:, i]
++    PlyData([PlyElement.describe(vertices, "vertex")]).write(str(path))
++
++
++def _register(points, colors, model, model_colors, translation, rotation):
++    """Trimmed point-to-point ICP in the object's local frame, with RGB correspondence cues."""
++    scale = .06 / 255
++    tree = cKDTree(np.column_stack((model, model_colors * scale)))
++    # Limit the solve cost; fusion below still uses the full observed cloud.
++    sample = slice(None, None, max(1, len(points) // 1500))
++    p, c = points[sample], colors[sample] * scale
++    for _ in range(12):
++        local = (p - translation) @ rotation
++        distances, ids = tree.query(np.column_stack((local, c)))
++        keep = distances <= min(.09, np.quantile(distances, .75))
++        if keep.sum() < max(12, .35 * len(p)):
++            return None
++        src, dst = model[ids[keep]], p[keep]
++        x0, y0 = src.mean(axis=0), dst.mean(axis=0)
++        u, singular, vt = np.linalg.svd((src - x0).T @ (dst - y0))
++        if singular[1] < 1e-7:
++            return None
++        adjust = np.diag([1, 1, np.linalg.det(vt.T @ u.T)])
++        new_rotation = vt.T @ adjust @ u.T
++        new_translation = y0 - new_rotation @ x0
++        change = np.linalg.norm(rotation - new_rotation) + np.linalg.norm(translation - new_translation)
++        translation, rotation = new_translation, new_rotation
++        if change < .001:
++            break
++    return rotation, translation
++
++
++def _supported_voxels(observations, voxel_size):
++    """Average one sample per view and voxel, keeping repeat observations on longer tracks."""
++    cells, samples = [], []
++    for cloud, colors in observations:
++        grid, index = np.unique(np.floor(cloud / voxel_size).astype('i4'), axis=0, return_index=True)
++        cells.append(grid)
++        samples.append(np.column_stack((cloud[index], colors[index])))
++    _, bins, support = np.unique(np.vstack(cells), axis=0, return_inverse=True, return_counts=True)
++    values = np.vstack(samples)
++    keep = support >= min(len(cells), 3)
++    averaged = np.column_stack([np.bincount(bins, weights=col) / support for col in values.T])[keep]
++    return averaged[:, :3].astype('f'), averaged[:, 3:].round().astype('uint8')
++
++
++def fuse_tracks(path, *, background=None):
++    """Write a local-frame model and estimated object-to-scene poses for each selected track."""
++    path = Path(path)
++    with np.load(path) as data:
++        xyz, colors = data["xyz_scene"], data["rgb"]
++        ids, frames, offsets = data["track_id"], data["frame"], data["offsets"]
++        selected, start, length = data["selected_ids"], int(data["start_frame"]), len(data["scene_to_camera"])
++    poses = np.full((len(selected), length, 4, 4), np.nan, np.float32)
++    models = []
++    for row, track in enumerate(selected):
++        chunks = np.flatnonzero(ids == track)
++        model = np.empty((0, 3), np.float32)
++        model_colors = np.empty((0, 3), np.uint8)
++        rotation = np.eye(3)
++        observations = []
++        for chunk in chunks:
++            sl = slice(offsets[chunk], offsets[chunk+1])
++            p, c = xyz[sl], colors[sl]
++            if len(p) < 12:
++                continue
++            center = np.median(p, axis=0)
++            if len(model):
++                # Last pose plus the observed centroid displacement initializes this frame.
++                estimate = _register(p, c, model, model_colors, translation + center - previous_center, rotation)
++                if estimate is None:
++                    continue
++                rotation, translation = estimate
++            else:
++                translation = center
++            previous_center = center
++            frame = frames[chunk] - start
++            poses[row, frame] = np.eye(4)
++            poses[row, frame, :3, :3], poses[row, frame, :3, 3] = rotation, translation
++            local = ((p - translation) @ rotation).astype('f')
++            observations.append((local, c))
++            # Prioritize earlier observations within each voxel to limit drift.
++            combined = np.vstack((model, local))
++            _, keep = np.unique(np.floor(combined/.015).astype(np.int32), axis=0, return_index=True)
++            model, model_colors = combined[keep], np.vstack((model_colors, c))[keep]
++        if observations:
++            model, model_colors = _supported_voxels(observations, .015)
++        write_cloud(path.parent / f"object_{track}.ply", model, model_colors)
++        models.append((model, model_colors))
++    valid = np.isfinite(poses[..., 0, 0])
++    snapshot = int(valid.sum(axis=0).argmax())
++    if background is not None:
++        scene_xyz, scene_colors = [background[:, :3]], [background[:, 3:]]
++        for row in np.flatnonzero(valid[:, snapshot]):
++            cloud, rgb = models[row]
++            pose = poses[row, snapshot]
++            scene_xyz.append(cloud @ pose[:3, :3].T + pose[:3, 3])
++            scene_colors.append(rgb)
++        write_cloud(path.parent / "scene.ply", np.vstack(scene_xyz), np.vstack(scene_colors))
++    np.savez_compressed(path.parent / "object_poses.npz", track_id=selected, object_to_scene=poses,
++                        start_frame=start, registration_valid=valid, scene_snapshot_frame=start + snapshot)
+diff --git a/flowhmr/pipeline/rgb_object_mesh.py b/flowhmr/pipeline/rgb_object_mesh.py
+new file mode 100644
+index 0000000..e98b1f4
+--- /dev/null
++++ b/flowhmr/pipeline/rgb_object_mesh.py
+@@ -0,0 +1,70 @@
++"""Fuse masked depth in each tracked object's coordinates, and project supported contacts onto it."""
++import numpy as np
++
++
++def _masked_rgbd(cam, colors, K, height, width, o3d):
++    uv = np.rint(cam[:, :2] / cam[:, 2:] * K.diagonal()[:2] + K[:2, 2]).astype(int)
++    keep = np.flatnonzero((cam[:, 2] > 0) & (uv[:, 0] >= 0) & (uv[:, 0] < width) &
++                          (uv[:, 1] >= 0) & (uv[:, 1] < height))
++    # Z-buffer overlapping samples after downsampling the depth image.
++    order = keep[np.argsort(cam[keep, 2])]
++    index, first = np.unique(uv[order, 1] * width + uv[order, 0], return_index=True)
++    depth = np.zeros((height, width), np.float32)
++    color = np.zeros((height, width, 3), np.uint8)
++    depth.ravel()[index] = cam[order[first], 2]
++    color.reshape(-1, 3)[index] = colors[order[first]]
++    return o3d.geometry.RGBDImage.create_from_color_and_depth(
++        o3d.geometry.Image(color), o3d.geometry.Image(depth), depth_scale=1., depth_trunc=80.,
++        convert_rgb_to_intensity=False)
++
++
++def mesh_contacts(folder, surfaces, selected, scene_to_camera, K, hw, owners, anchors):
++    import open3d as o3d
++
++    snapped = np.zeros(owners.shape, bool)
++    if not len(selected):
++        return snapped
++    height, width = hw
++    scale = min(1., 640 / max(height, width))
++    h, w = round(height*scale), round(width*scale)
++    intr = K * np.array([[w/width], [h/height], [1]])
++    camera = o3d.camera.PinholeCameraIntrinsic(w, h, intr[0,0], intr[1,1], intr[0,2], intr[1,2])
++    with np.load(folder / "object_poses.npz") as result:
++        poses, valid = result["object_to_scene"], result["registration_valid"]
++    for row, track in enumerate(selected):
++        chunks = [(i, cloud, color) for i, frame in enumerate(surfaces)
++                  for obj, cloud, color in frame if obj == track and valid[row, i]]
++        if not chunks:
++            continue
++        first = chunks[0][1]
++        size = (np.quantile(first, .95, axis=0) - np.quantile(first, .05, axis=0)).max()
++        voxel = float(np.clip(size / 85, .003, .018))
++        volume = o3d.pipelines.integration.ScalableTSDFVolume(
++            voxel_length=voxel, sdf_trunc=4*voxel, color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8)
++        object_to_camera = scene_to_camera @ poses[row]
++        # Every third observation plus the last view covers the track at up to 10 Hz.
++        for index in np.unique(np.r_[np.arange(0, len(chunks), 3), len(chunks)-1]):
++            i, cloud, color = chunks[index]
++            rgbd = _masked_rgbd(cloud, color, intr, h, w, o3d)
++            volume.integrate(rgbd, camera, object_to_camera[i])
++        mesh = volume.extract_triangle_mesh()
++        if not mesh.has_triangles():
++            continue
++        mesh.compute_vertex_normals()
++        destination = str(folder / f"object_{track}_mesh.ply")
++        if not o3d.io.write_triangle_mesh(destination, mesh):
++            raise OSError(f"Could not write {destination}")
++        scene = o3d.t.geometry.RaycastingScene(nthreads=4)
++        scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
++        for i in np.flatnonzero(valid[row] & (owners == track).any(axis=(1, 2))):
++            hand, site = np.nonzero(owners[i] == track)
++            rt = object_to_camera[i]
++            local = (anchors[i, hand, site] - rt[:3, 3]) @ rt[:3, :3]
++            query = o3d.core.Tensor(np.ascontiguousarray(local, dtype=np.float32))
++            closest = scene.compute_closest_points(query)["points"].numpy()
++            # Fuse only where the rigid reconstruction agrees with the observed surface.
++            agree = np.linalg.norm(closest - local, axis=-1) <= min(.03, 2 * voxel)
++            hand, site = hand[agree], site[agree]
++            anchors[i, hand, site] = closest[agree] @ rt[:3, :3].T + rt[:3, 3]
++            snapped[i, hand, site] = True
++    return snapped
+diff --git a/flowhmr/pipeline/v2m_inference.py b/flowhmr/pipeline/v2m_inference.py
+index 6bb490e..fba2768 100644
+--- a/flowhmr/pipeline/v2m_inference.py
++++ b/flowhmr/pipeline/v2m_inference.py
+@@ -1,10 +1,9 @@
+ import os
+ import shutil
+-import subprocess
+ import time
+ from dataclasses import dataclass, field
+ from enum import Enum
+-from typing import Callable, List, Optional
++from typing import Callable
+ 
+ import cv2
+ import numpy as np
+@@ -259,8 +258,8 @@ def _rotate_smplh_params_y180(poses_aa: np.ndarray, trans: np.ndarray):
+     return poses_aa, trans
+ 
+ 
+-def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True, export_mesh: bool = True):
+-    """Write the SMPL-H npz and, if the Autodesk FBX SDK is installed, the .fbx."""
++def smplh_parameters(output: dict, length: int) -> dict:
++    """Convert native FlowHMR tensors to SMPL-H axis-angle in the output world frame."""
+     from flowhmr.core.math.geometry import (
+         rot6d_to_rotation_matrix,
+         rotation_matrix_to_angle_axis,
+@@ -274,7 +273,7 @@ def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True,
+     poses = rotation_matrix_to_angle_axis(rotations)
+ 
+     poses_np = poses.cpu().numpy()
+-    trans_np = trans.cpu().numpy()
++    trans_np = trans.cpu().numpy().copy()
+ 
+     # Rotate 180° around Y axis before saving
+     _rotate_smplh_params_y180(poses_np, trans_np)
+@@ -300,6 +299,11 @@ def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True,
+     if "pelvis_world" in output:
+         params["pelvis_world"] = output["pelvis_world"][0, :length].cpu().numpy()
+ 
++    return params
++
++
++def write_smplh(params: dict, output_path: str, save_npz: bool = True, export_mesh: bool = True):
++    """Write the same native parameters to NPZ and, when available, FBX."""
+     os.makedirs(os.path.dirname(output_path), exist_ok=True)
+     if save_npz:
+         npz_path = output_path.replace(".fbx", ".npz")
+@@ -313,6 +317,10 @@ def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True,
+     smplh2fbx.convert_npz_to_fbx(params, output_path, export_mesh=export_mesh)
+ 
+ 
++def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True, export_mesh: bool = True):
++    write_smplh(smplh_parameters(output, length), output_path, save_npz, export_mesh)
++
++
+ # Bbox visualization helpers
+ 
+ def draw_bbox_on_frame(frame_bgr: np.ndarray, bbox_xyxy: np.ndarray) -> np.ndarray:
+@@ -441,7 +449,7 @@ class V2MInferenceEngine:
+                    j_regressor_path: str = None) -> "V2MInferenceEngine":
+         device_obj = torch.device(device)
+ 
+-        print("[V2MInferenceEngine] Loading models (lite mode, skip YOLOX & SAM3D)...")
++        print("[V2MInferenceEngine] Loading motion models...")
+         t0 = time.time()
+ 
+         from flowhmr.core.bodymodels.smpl_skeleton import SMPLSkeleton, SMPLMesh
+@@ -451,16 +459,9 @@ class V2MInferenceEngine:
+         else:
+             model_cfg = load_yaml(model_cfg_path)
+ 
+-        bp_kwargs = {}
+-        if smpl_model_path is not None:
+-            bp_kwargs["smpl_model_path"] = smpl_model_path
+-        if j_regressor_path is not None:
+-            bp_kwargs["j_regressor_path"] = j_regressor_path
+-
+         pipe = build_pipeline(
+-            model_cfg, device=device, ckpt=ckpt,
+-            validation_steps=validation_steps,
+-            **bp_kwargs,
++            model_cfg, device=device, ckpt=ckpt, validation_steps=validation_steps,
++            smpl_model_path=smpl_model_path, j_regressor_path=j_regressor_path,
+         )
+         print(f"  Pipeline loaded ({sum(p.numel() for p in pipe.parameters()):,} params)")
+ 
+@@ -479,7 +480,7 @@ class V2MInferenceEngine:
+             postprocess = None
+             print("  Postprocess: off")
+ 
+-        print(f"  All models loaded in lite mode ({time.time() - t0:.1f}s)")
++        print(f"  Motion models loaded ({time.time() - t0:.1f}s)")
+ 
+         return cls(
+             pipeline=pipe,
+@@ -503,7 +504,6 @@ class V2MInferenceEngine:
+         t0 = time.time()
+ 
+         from flowhmr.utils.runtime_video_processing import VideoProcessor
+-        from flowhmr.core.bodymodels.smpl_skeleton import SMPLSkeleton, SMPLMesh
+ 
+         proc = VideoProcessor(backend=detector_backend, device=device_obj)
+ 
+@@ -522,41 +522,12 @@ class V2MInferenceEngine:
+             sam_extractor = build_sam3d_extractor(sam_dev)
+             print(f"  SAM3D extractor loaded (single GPU: {sam_dev})")
+ 
+-        if isinstance(model_cfg_path, dict):
+-            model_cfg = model_cfg_path
+-        else:
+-            model_cfg = load_yaml(model_cfg_path)
+-        pipe = build_pipeline(
+-            model_cfg, device=device, ckpt=ckpt,
+-            validation_steps=validation_steps,
+-        )
+-        print(f"  Pipeline loaded ({sum(p.numel() for p in pipe.parameters()):,} params)")
+-
+-        body_model = SMPLSkeleton().to(device_obj)
+-        print(f"  SMPL body model loaded")
+-
+-        smpl_mesh = SMPLMesh().to(device_obj)
+-        print(f"  SMPL mesh model loaded")
+-
+-        if postprocess:
+-            from flowhmr.utils.runtime_v2m_postprocess_simple import PostprocessPipeline
+-            postprocess = PostprocessPipeline.default(body_model=body_model, smpl_mesh=smpl_mesh)
+-            print("  Postprocess: on")
+-        else:
+-            postprocess = None
+-            print("  Postprocess: off")
+-
++        engine = cls.build_lite(ckpt, model_cfg_path, device=device,
++                                validation_steps=validation_steps, postprocess=postprocess)
++        engine.proc = proc
++        engine.sam_extractor = sam_extractor
+         print(f"  All models loaded ({time.time() - t0:.1f}s)")
+-
+-        return cls(
+-            pipeline=pipe,
+-            proc=proc,
+-            sam_extractor=sam_extractor,
+-            body_model=body_model,
+-            smpl_mesh=smpl_mesh,
+-            postprocess=postprocess,
+-            device=device_obj,
+-        )
++        return engine
+ 
+     # Stage 1: Preprocess
+     def run_preprocess(self, video_path: str, output_dir: str,
+@@ -613,7 +584,8 @@ class V2MInferenceEngine:
+ 
+         if not tracking_result.tracks:
+             print(f"  [detection] No tracks found, falling back to full-image bbox")
+-            bbox_xyxy = self.proc.compute_bboxes(working_video)
++            bbox, _ = VideoProcessor.track_bboxes(tracking_result, -1)
++            bbox_xyxy = torch.from_numpy(bbox)
+             K_all, _ = self.proc.compute_camera_K(working_video)
+             VideoProcessor.save_bbox_npz(bbox_npz_path, bbox_xyxy, detector_backend=backend)
+             self.proc.save_camera_npz(camera_npz_path, K_all)
+@@ -648,7 +620,7 @@ class V2MInferenceEngine:
+ 
+         best_idx = VideoProcessor.select_best_track(tracking_result)
+         bbox_xyxy, K_all, frame_range = self._finalize_detection(
+-            tracking_result, best_idx, working_video, sub_dir,
++            tracking_result, best_idx, working_video,
+             bbox_npz_path, camera_npz_path,
+         )
+         print(f"  [detection] Auto-selected track {tracking_result.tracks[best_idx].track_id} "
+@@ -659,14 +631,13 @@ class V2MInferenceEngine:
+     def confirm_detection(self, person_id: int, detection_result: dict,
+                           progress_cb: Callable[[int, str], None] = None) -> dict:
+         tracking_result = detection_result["_tracking_result"]
+-        sub_dir = detection_result["_sub_dir"]
+         working_video = detection_result["_working_video"]
+         bbox_npz_path = detection_result["_bbox_npz_path"]
+         camera_npz_path = detection_result["_camera_npz_path"]
+ 
+         _cb(progress_cb, 70, f"Computing bbox for person {person_id}")
+         bbox_xyxy, K_all, frame_range = self._finalize_detection(
+-            tracking_result, person_id, working_video, sub_dir,
++            tracking_result, person_id, working_video,
+             bbox_npz_path, camera_npz_path,
+         )
+         print(f"  [detection] User selected person {person_id}")
+@@ -674,20 +645,14 @@ class V2MInferenceEngine:
+         return {"bbox_xyxy": bbox_xyxy, "K_all": K_all, "frame_range": frame_range}
+ 
+     def _finalize_detection(self, tracking_result, track_idx: int,
+-                            working_video: str, sub_dir: str,
++                            working_video: str,
+                             bbox_npz_path: str, camera_npz_path: str):
+         from flowhmr.utils.runtime_video_processing import VideoProcessor
+ 
+-        track = tracking_result.tracks[track_idx]
+-
+-        frame_start = int(track.frames.min())
+-        frame_end = int(track.frames.max()) + 1 # exclusive
+-
+-        bbox_arr = VideoProcessor.interpolate_track(track, tracking_result.total_frames)
+-        bbox_arr = VideoProcessor.smooth_bboxes(bbox_arr, tracking_result.width, tracking_result.height)
+-
+-        bbox_arr = bbox_arr[frame_start:frame_end]
+-        bbox_xyxy = torch.from_numpy(bbox_arr).to(torch.float32)
++        bbox, (frame_start, last_frame) = VideoProcessor.track_bboxes(tracking_result, track_idx)
++        frame_end = int(last_frame) + 1  # Staged API uses an exclusive end.
++        frame_start = int(frame_start)
++        bbox_xyxy = torch.from_numpy(bbox)
+ 
+         K_all_full, _ = self.proc.compute_camera_K(working_video)
+         K_all = K_all_full[frame_start:frame_end]
+@@ -698,13 +663,10 @@ class V2MInferenceEngine:
+             print(f"  [detection] Track frame range: {frame_start}-{frame_end} "
+                   f"({frame_end - frame_start} frames) / total {tracking_result.total_frames}")
+ 
+-        bbox_np = bbox_xyxy.detach().cpu().numpy().astype(np.float32)
+-        save_kw = {"bbox": bbox_np, "start_end": np.array([0, bbox_np.shape[0]], dtype=np.int64),
+-                   "detector_backend": getattr(self.proc, "backend", "yolox")}
+-        if frame_range is not None:
+-            save_kw["frame_range"] = np.array(frame_range, dtype=np.int64)
+-        np.savez(bbox_npz_path, **save_kw)
+-
++        VideoProcessor.save_bbox_npz(
++            bbox_npz_path, bbox_xyxy, detector_backend=getattr(self.proc, "backend", "yolox"),
++            frame_range=frame_range,
++        )
+         self.proc.save_camera_npz(camera_npz_path, K_all)
+ 
+         return bbox_xyxy, K_all, frame_range
+@@ -733,54 +695,6 @@ class V2MInferenceEngine:
+         cv2.imwrite(thumb_path, crop)
+         return thumb_path
+ 
+-    def _trim_video(self, video_path: str, frame_start: int, frame_end: int,
+-                    sub_dir: str) -> str:
+-        meta = self.proc.get_video_meta(video_path)
+-        fps = meta.fps
+-        start_time = frame_start / fps
+-        duration = (frame_end - frame_start) / fps
+-
+-        video_name = os.path.basename(sub_dir)
+-        trimmed_path = os.path.join(sub_dir, f"{video_name}_trimmed.mp4")
+-
+-        if os.path.exists(trimmed_path):
+-            print(f"  [trim] CACHED: {trimmed_path}")
+-            return trimmed_path
+-
+-        def build_cmd(encoder_name: str) -> List[str]:
+-            cmd = [
+-                "ffmpeg", "-y",
+-                "-i", video_path,
+-                "-ss", str(start_time),
+-                "-t", str(duration),
+-                "-c:v", encoder_name, "-vsync", "1", "-pix_fmt", "yuv420p", "-an",
+-            ]
+-            if "libx264" in encoder_name or "libx265" in encoder_name:
+-                cmd += ["-preset", "fast", "-crf", "22"]
+-            cmd.append(trimmed_path)
+-            return cmd
+-
+-        candidate_encoders: List[str] = ["libx264", "h264_nvenc", "mpeg4", "libx265"]
+-        last_error = ""
+-        for enc in candidate_encoders:
+-            cmd = build_cmd(enc)
+-            result = subprocess.run(cmd, capture_output=True, text=True)
+-            if result.returncode == 0:
+-                break
+-            last_error = result.stderr.strip() if result.stderr else str(result.returncode)
+-        else:
+-            raise RuntimeError(
+-                f"FFmpeg trim FAILED (tried encoders: {candidate_encoders}): {last_error}"
+-            )
+-
+-        trimmed_meta = self.proc.get_video_meta(trimmed_path)
+-        expected = frame_end - frame_start
+-        actual = trimmed_meta.total_frames
+-        print(f"  [trim] frames {frame_start}-{frame_end} ({expected} expected), "
+-              f"actual trimmed: {actual} frames")
+-
+-        return trimmed_path
+-
+     # Stage 3: Feature Extract
+     def run_feature_extract(self, working_video: str, bbox_xyxy: Tensor, K_all: Tensor,
+                         sub_dir: str, max_frames: int = None,
+@@ -833,17 +747,36 @@ class V2MInferenceEngine:
+         _cb(progress_cb, 100, "Feature extraction done")
+         return {"sam_tokens": sam_tokens}
+ 
++    @torch.no_grad()
++    def _align_first_frame_to_floor(self, output):
++        vertices = self.smpl_mesh({
++            "rot6d": output["rot6d"][:, 0],
++            "shapes": output["shapes"][:, 0],
++            "trans": output["trans"][:, 0],
++        })["vertices"]
++        floor_y = vertices[:, :, 1].amin(dim=1)
++        trans = output["trans"].clone()
++        trans[:, :, 1] -= floor_y[:, None]
++        print(f"  [generation] Origin floor offset: {floor_y[0].item()*1000:.1f}mm")
++        return dict(output, trans=trans)
++
+     # Stage 4: Generation
+     def run_generation(self, sam_tokens: Tensor, sub_dir: str, video_name: str, *,
+                        seed: int = 0, cfg_scale: float = 1.0,
+                        export_mesh: bool = True,
++                       camera_RT: Tensor | None = None,
++                       hand_observations: dict | None = None, track_range: tuple[int, int] | None = None,
++                       cancel_check: Callable[[], None] = None,
+                        progress_cb: Callable[[int, str], None] = None) -> dict:
+         T = sam_tokens.shape[0]
++        if hand_observations is not None and track_range is None:
++            raise ValueError("Hand refinement requires the selected track frame range")
+ 
+         _cb(progress_cb, 0, "ODE sampling")
+         t0 = time.time()
+ 
+-        camera_RT = torch.eye(4, dtype=torch.float32).unsqueeze(0).repeat(T, 1, 1)
++        if camera_RT is None:
++            camera_RT = torch.eye(4, dtype=torch.float32).expand(T, -1, -1)
+         feature_dict = build_feature_dict(sam_tokens, camera_RT, self.device)
+         print(f"  [generation] Feature dict: { {k: tuple(v.shape) for k, v in feature_dict.items()} }")
+ 
+@@ -853,37 +786,43 @@ class V2MInferenceEngine:
+                 seeds=[seed],
+                 length=T,
+                 cfg_scale=cfg_scale,
++                step_callback=cancel_check,
+             )
+ 
+         print(f"  [generation] Output: { {k: tuple(v.shape) for k, v in output.items() if isinstance(v, Tensor)} }")
+         _cb(progress_cb, 50, "ODE sampling done, exporting")
+ 
+-        origin_output = {k: v.clone() if isinstance(v, Tensor) else v for k, v in output.items()}
+-        with torch.no_grad():
+-            first_rot6d = origin_output["rot6d"][:, :1]
+-            first_shapes = origin_output["shapes"]
+-            first_trans = origin_output["trans"][:, :1]
+-            B_o = first_rot6d.shape[0]
+-            first_mesh_out = self.smpl_mesh(
+-                {"rot6d": first_rot6d.reshape(B_o, 52, 6),
+-                 "shapes": first_shapes.reshape(B_o, -1),
+-                 "trans": first_trans.reshape(B_o, 3)},
+-            )
+-            first_verts = first_mesh_out["vertices"]
+-            floor_y = first_verts[:, :, 1].min(dim=-1)[0]
+-            origin_output["trans"][:, :, 1] -= floor_y[:, None]
+-            print(f"  [generation] Origin floor offset: {floor_y[0].item()*1000:.1f}mm")
+-
+         origin_fbx_path = os.path.join(sub_dir, f"{video_name}_seed{seed}_origin.fbx")
+-        save_fbx(origin_output, length=T, output_path=origin_fbx_path, save_npz=True, export_mesh=export_mesh)
+-        _cb(progress_cb, 70, "Origin FBX saved")
+-
+-        fbx_path = origin_fbx_path
+-        if self.postprocess is not None:
++        if self.postprocess is None:
++            candidate = self._align_first_frame_to_floor(output)
++            fbx_path = origin_fbx_path
++        else:
++            if hand_observations is None:
++                original = self._align_first_frame_to_floor(output)
++                save_fbx(original, length=T, output_path=origin_fbx_path, export_mesh=export_mesh)
++            else:
++                origin_fbx_path = None
+             output = self.postprocess.run(output)
++            candidate = output
+             fbx_path = os.path.join(sub_dir, f"{video_name}_seed{seed}.fbx")
+-            save_fbx(output, length=T, output_path=fbx_path, save_npz=True, export_mesh=export_mesh)
+-        _cb(progress_cb, 95, "Post-processed FBX saved")
++
++        if hand_observations is None:
++            save_fbx(candidate, length=T, output_path=fbx_path, export_mesh=export_mesh)
++        else:
++            from flowhmr.core.bodymodels.lbs_function import batch_rodrigues
++            from flowhmr.core.math.geometry import rotation_matrix_to_rot6d
++            from flowhmr.pipeline.hand_contact import refine_hands
++
++            _cb(progress_cb, 70, "Fitting native SMPL-H hand contacts")
++            params = refine_hands(smplh_parameters(candidate, T), hand_observations, track_range, self.smpl_mesh)
++            # Keep the tensor API consistent with the native axis-angle export.
++            rot6d = candidate["rot6d"].clone()
++            angles = rot6d.new_tensor(params["poses"][:, 16:])
++            rot6d[0, :, 16:] = rotation_matrix_to_rot6d(batch_rodrigues(angles.reshape(-1, 3))).reshape(T, 36, 6)
++            output = dict(candidate, rot6d=rot6d, body_rot6d=rot6d[:, :, 1:])
++            if "local_joints_positions" in params:
++                output["local_joints_positions"] = rot6d.new_tensor(params["local_joints_positions"])[None]
++            write_smplh(params, fbx_path, export_mesh=export_mesh)
+ 
+         print(f"  [generation] Done ({time.time() - t0:.1f}s)")
+         _cb(progress_cb, 100, "Generation complete")
+@@ -895,7 +834,8 @@ class V2MInferenceEngine:
+ 
+     def process_video(self, video_path: str, output_dir: str, *,
+                       seed: int = 0, cfg_scale: float = 1.0,
+-                      max_frames: int = None,
++                      max_frames: int = None, hand_observations: dict | None = None,
++                      rgb_interaction: bool = False,
+                       vggt_frame_interval: int = 1,
+                       static_camera: bool = False,
+                       camera_backend: str = DEFAULT_CAMERA, detector_backend: str = None,
+@@ -960,6 +900,8 @@ class V2MInferenceEngine:
+             _pcb(StageName.DETECTION, 60, f"Found {len(result.tracks)} person(s)")
+ 
+             if not result.tracks:
++                if rgb_interaction:
++                    raise ValueError("RGB interaction requires a visible tracked person")
+                 track_idx = -1
+                 print(f"  [bbox] WARN no_tracks -> full-image bbox x {result.total_frames} frames")
+             else:
+@@ -999,18 +941,31 @@ class V2MInferenceEngine:
+ 
+         _limit_track_frames(bbox_npz_path, max_frames, dependent_paths=dependent_paths)
+ 
+-        print(f"\n  === Step 2: {camera_mode} Camera ===")
+-        _pcb(StageName.CAMERA, 0, f"Preparing {camera_mode} camera")
++        camera_label = "RGB scene" if rgb_interaction else camera_mode
++        print(f"\n  === Step 2: {camera_label} Camera ===")
++        _pcb(StageName.CAMERA, 0, f"Preparing {camera_label} camera")
+ 
+         with np.load(bbox_npz_path) as data:
+-            start_end_arr = data["start_end"].astype(np.int64)
+-        s, e = int(start_end_arr[0]), int(start_end_arr[1])
++            s, e = map(int, data["start_end"])
++            bbox_track = data["bbox"].astype(np.float32, copy=False)
+         t_track = e - s + 1
+ 
+         from flowhmr.utils.runtime_vggt_camera import (
+             extract_vggt_camera, make_static_camera, _vggt_opencv_to_yup_rt,
+         )
+ 
++        if rgb_interaction:
++            from flowhmr.pipeline.rgb_interaction import reconstruct_interaction
++            if hand_observations is not None:
++                raise ValueError("RGB interaction and external hand observations are mutually exclusive")
++            tokens, observations = reconstruct_interaction(working_video, bbox_track, s, self.sam_extractor,
++                                                           self.device, sub_dir, static_camera)
++            self.run_generation(tokens, sub_dir, video_name, seed=seed, cfg_scale=cfg_scale,
++                                camera_RT=_vggt_opencv_to_yup_rt(torch.from_numpy(observations["scene_to_camera"])),
++                                hand_observations=observations, track_range=(s, e), cancel_check=cancel_check,
++                                progress_cb=lambda pct, msg: _pcb(StageName.GENERATION, pct, msg))
++            return sub_dir
++
+         camera_stamp = os.stat(camera_npz_path).st_mtime_ns if os.path.exists(camera_npz_path) else None
+         if camera_mode == "static":
+             meta = VideoProcessor.get_video_meta(working_video)
+@@ -1045,38 +1000,20 @@ class V2MInferenceEngine:
+         print(f"\n  === Step 3: SAM Feature ===")
+         _pcb(StageName.FEATURE_EXTRACT, 0, "Starting SAM extraction")
+ 
+-        feature_cached = False
++        sam_tokens = None
+         if os.path.exists(feat_pt_path):
+             try:
+-                cached_tokens = torch.load(feat_pt_path, map_location="cpu", weights_only=True)
+-                feature_cached = (
+-                    torch.is_tensor(cached_tokens)
+-                    and cached_tokens.shape == (t_track, 3072)
+-                )
+-                del cached_tokens
++                cached = torch.load(feat_pt_path, map_location="cpu", weights_only=True)
++                if torch.is_tensor(cached) and cached.shape == (t_track, 3072):
++                    sam_tokens = cached.to(torch.float32).contiguous()
+             except Exception as exc:
+                 print(f"  [sam] cached features could not be loaded ({exc}), recomputing")
+-        if feature_cached:
++        if sam_tokens is not None:
+             print(f"  [sam] skip (exists): {feat_pt_path}")
+             _pcb(StageName.FEATURE_EXTRACT, 100, "SAM cached")
+         else:
+-            if os.path.exists(feat_pt_path):
+-                print(f"  [sam] invalid cached features, expected ({t_track}, 3072); recomputing")
+-            data = np.load(bbox_npz_path)
+-            bbox_track = data["bbox"].astype(np.float32)
+-            start_end_arr = data["start_end"].astype(np.int64)
+-            s, e = int(start_end_arr[0]), int(start_end_arr[1])
+-            t_track = e - s + 1
+-
+-            meta = VideoProcessor.get_video_meta(working_video)
+-            total_frames = meta.total_frames
+-            if total_frames <= 0:
+-                cap = cv2.VideoCapture(working_video)
+-                total_frames = 0
+-                while cap.read()[0]:
+-                    total_frames += 1
+-                cap.release()
+-
++            K_all, _ = proc.compute_camera_K(working_video)
++            total_frames = len(K_all)
+             bbox_full = np.empty((total_frames, 4), dtype=np.float32)
+             if s > 0:
+                 bbox_full[:s] = bbox_track[0]
+@@ -1092,7 +1029,6 @@ class V2MInferenceEngine:
+             )
+ 
+             bbox_full_t = torch.from_numpy(bbox_full).float()
+-            K_all, _ = self.proc.compute_camera_K(working_video)
+ 
+             K_track = torch.from_numpy(camera_result.K).to(torch.float32)
+             assert K_track.shape[0] == t_track, (
+@@ -1117,76 +1053,27 @@ class V2MInferenceEngine:
+                 frame_batch_size=sam_chunk_size,
+             )
+ 
+-            tokens = tokens_full[s:e + 1].contiguous().cpu().to(torch.float32)
+-            if tokens.shape != (t_track, 3072):
++            sam_tokens = tokens_full[s:e + 1].contiguous().cpu().to(torch.float32)
++            if sam_tokens.shape != (t_track, 3072):
+                 raise ValueError(
+-                    f"SAM returned {tuple(tokens.shape)} for track [{s},{e}], "
++                    f"SAM returned {tuple(sam_tokens.shape)} for track [{s},{e}], "
+                     f"expected ({t_track}, 3072); incomplete features were not cached."
+                 )
+-            torch.save(tokens, feat_pt_path)
+-            print(f"  [sam] saved -> {feat_pt_path}  (shape={tuple(tokens.shape)})")
++            torch.save(sam_tokens, feat_pt_path)
++            print(f"  [sam] saved -> {feat_pt_path}  (shape={tuple(sam_tokens.shape)})")
+             _pcb(StageName.FEATURE_EXTRACT, 100, "SAM done")
+ 
+         # ==== Step 4: Generation ====
+         print(f"\n  === Step 4: Generation ===")
+-        _pcb(StageName.GENERATION, 0, "Starting generation")
+-
+-        origin_fbx_path = os.path.join(sub_dir, f"{video_name}_seed{seed}_origin.fbx")
+-        final_fbx_path = os.path.join(sub_dir, f"{video_name}_seed{seed}.fbx")
+-
+-        data = np.load(bbox_npz_path)
+-        start_end_arr = data["start_end"].astype(np.int64)
+-        s, e = int(start_end_arr[0]), int(start_end_arr[1])
+-        expected_len = e - s + 1
+-
+-        sam_tokens = torch.load(feat_pt_path, map_location="cpu", weights_only=True)
+-        sam_tokens = sam_tokens.to(torch.float32).contiguous()
+-        T = sam_tokens.shape[0]
+-        assert T == expected_len, f"sam_tokens.shape[0]={T} != expected {expected_len}"
+-        print(f"  [gen] T={T}, range=[{s},{e}], seed={seed}, cfg={cfg_scale}")
+-
+         camera_RT = _vggt_opencv_to_yup_rt(
+             torch.from_numpy(camera_result.camera_RT).to(torch.float32),
+         )
+-        feature_dict = build_feature_dict(sam_tokens, camera_RT, self.device)
+-
+-        with torch.no_grad():
+-            output = self.pipeline.generate(
+-                feature=feature_dict,
+-                seeds=[seed],
+-                length=T,
+-                cfg_scale=cfg_scale,
+-                step_callback=cancel_check,
+-            )
+-        _pcb(StageName.GENERATION, 50, "ODE sampling done, exporting")
+-
+-        origin_output = {k: v.clone() if isinstance(v, Tensor) else v
+-                        for k, v in output.items()}
+-        with torch.no_grad():
+-            first_rot6d = origin_output["rot6d"][:, :1]
+-            first_shapes = origin_output["shapes"]
+-            first_trans = origin_output["trans"][:, :1]
+-            B_o = first_rot6d.shape[0]
+-            first_mesh_out = self.smpl_mesh(
+-                {"rot6d": first_rot6d.reshape(B_o, 52, 6),
+-                 "shapes": first_shapes.reshape(B_o, -1),
+-                 "trans": first_trans.reshape(B_o, 3)},
+-            )
+-            first_verts = first_mesh_out["vertices"]
+-            floor_y = first_verts[:, :, 1].min(dim=-1)[0]
+-            origin_output["trans"][:, :, 1] -= floor_y[:, None]
+-
+-        save_fbx(origin_output, length=T, output_path=origin_fbx_path,
+-                 save_npz=True, export_mesh=True)
+-        _pcb(StageName.GENERATION, 70, "Origin FBX saved")
+-
+-        if self.postprocess is not None:
+-            output = self.postprocess.run(output)
+-            save_fbx(output, length=T, output_path=final_fbx_path,
+-                     save_npz=True, export_mesh=True)
+-        _pcb(StageName.GENERATION, 100, "Generation complete")
+-
+-
++        self.run_generation(
++            sam_tokens, sub_dir, video_name, seed=seed, cfg_scale=cfg_scale,
++            camera_RT=camera_RT, cancel_check=cancel_check,
++            hand_observations=hand_observations, track_range=(s, e),
++            progress_cb=lambda percent, message: _pcb(StageName.GENERATION, percent, message),
++        )
+         return sub_dir
+ 
+     def process_videos(self, video_paths: list, output_dir: str, **kwargs) -> list:
+diff --git a/flowhmr/utils/runtime_video_processing.py b/flowhmr/utils/runtime_video_processing.py
+index 7ef0c7f..295106a 100755
+--- a/flowhmr/utils/runtime_video_processing.py
++++ b/flowhmr/utils/runtime_video_processing.py
+@@ -490,10 +490,12 @@ class VideoProcessor:
+ 
+     # I/O helpers (static)
+     @staticmethod
+-    def save_bbox_npz(bbox_npz_path: str, bbox_xyxy: Tensor, *, detector_backend="yolox") -> None:
++    def save_bbox_npz(bbox_npz_path: str, bbox_xyxy: Tensor, *, detector_backend="yolox",
++                      frame_range=None) -> None:
+         bbox = bbox_xyxy.detach().cpu().numpy().astype(np.float32)
++        metadata = {"frame_range": np.asarray(frame_range, dtype=np.int64)} if frame_range is not None else {}
+         np.savez(bbox_npz_path, bbox=bbox, start_end=np.array([0, bbox.shape[0]], dtype=np.int64),
+-                 detector_backend=detector_backend)
++                 detector_backend=detector_backend, **metadata)
+ 
+     @staticmethod
+     def save_camera_npz(camera_npz_path: str, K_all: Tensor) -> None:
+diff --git a/run_v2m_demo_generation.py b/run_v2m_demo_generation.py
+index dace75d..2d0b57b 100755
+--- a/run_v2m_demo_generation.py
++++ b/run_v2m_demo_generation.py
+@@ -65,9 +65,17 @@ def check_files(ckpt, *, static_camera=False, camera=DEFAULT_CAMERA, detector=DE
+         sys.exit("missing files (see docs/install.md):\n  " + "\n  ".join(missing))
+ 
+ 
+-def run_video(engine, video, args, tag, *, variant_tag=None):
++def run_video(engine, video, args, tag, *, variant_tag=None, hand_observations=None):
+     stem = os.path.splitext(os.path.basename(video))[0]
+-    out_dir = os.path.join(OUTPUT_ROOT, stem)
++    root = OUTPUT_ROOT
++    rgb = getattr(args, "rgb_interaction", False)
++    if rgb:
++        directory = os.environ.get("FLOWHMR_RGB_OUTPUT", os.path.join(root, "rgb-interaction"))
++        os.makedirs(directory, exist_ok=True)
++        root = tempfile.mkdtemp(prefix="run-", dir=directory)
++        variant_tag = None
++        print(f"  [rgb] Output directory: {os.path.join(root, stem)}", flush=True)
++    out_dir = os.path.join(root, stem)
+     if args.overwrite:
+         suffixes = ["30fps.mp4", "bbox.npz"]
+         for mode in CAMERA_WEIGHTS:
+@@ -77,9 +85,10 @@ def run_video(engine, video, args, tag, *, variant_tag=None):
+             if os.path.exists(path):
+                 os.remove(path)
+ 
+-    engine.process_video(video, OUTPUT_ROOT, seed=args.seed, cfg_scale=args.cfg_scale,
++    engine.process_video(video, root, seed=args.seed, cfg_scale=args.cfg_scale,
+                          vggt_frame_interval=args.vggt_interval, static_camera=args.static_camera,
+-                         camera_backend=getattr(args, "camera", DEFAULT_CAMERA), sam_chunk_size=args.sam_chunk_size)
++                         camera_backend=getattr(args, "camera", DEFAULT_CAMERA), sam_chunk_size=args.sam_chunk_size,
++                         hand_observations=hand_observations, rgb_interaction=rgb)
+ 
+     # process_video writes <stem>_seed<k>_origin.* (raw) and, with post-processing,
+     # <stem>_seed<k>.*; keep the final one as <tag>.* and drop the other.
+@@ -123,8 +132,8 @@ def parse_args():
+     p.add_argument("--detector", choices=DETECTOR_WEIGHTS, default=DEFAULT_DETECTOR,
+                    help="person detector (default: %(default)s)")
+     camera_group = p.add_mutually_exclusive_group()
+-    camera_group.add_argument("--camera", choices=CAMERA_WEIGHTS, default=DEFAULT_CAMERA,
+-                              help="camera backend (default: %(default)s, estimates pose and intrinsics)")
++    camera_group.add_argument("--camera", choices=CAMERA_WEIGHTS,
++                              help=f"body-only camera backend (default: {DEFAULT_CAMERA})")
+     p.add_argument("--camera_interval", "--vggt_interval", dest="vggt_interval", type=int, default=1,
+                    help="run VGGT-Omega or Pi4 on every N-th frame (camera interpolated in between); "
+                         "use 10-30 for long videos or limited GPU memory; ignored with --static_camera")
+@@ -132,9 +141,19 @@ def parse_args():
+                    help="skip camera estimation for a fixed camera; use a constant pose and default intrinsics")
+     p.add_argument("--sam_chunk_size", type=int, default=16,
+                    help="frames per SAM body batch; hand batch is twice this size (default: 16)")
++    contact = p.add_mutually_exclusive_group()
++    contact.add_argument("--rgb-interaction", action="store_true", help="infer the scene, objects and hand contacts from RGB")
++    contact.add_argument("--body-only", action="store_true", help="use the original FlowHMR body-only pipeline")
++    contact.add_argument("--hand-contact-data", metavar="NPZ",
++                   help="fit SMPL-H hands to hand observations and interaction object anchors or tracked surfaces")
+     p.add_argument("--overwrite", action="store_true",
+                    help="recompute cached detection / camera / SAM features")
+     args = p.parse_args()
++    if args.rgb_interaction and args.camera:
++        p.error("--rgb-interaction estimates the camera from scene depth; --camera selects a body-only backend")
++    if not (args.body_only or args.hand_contact_data or args.camera) and os.environ.get("FLOWHMR_RGB_DEFAULT") == "1":
++        args.rgb_interaction = True
++    args.camera = args.camera or DEFAULT_CAMERA
+     if args.vggt_interval < 1:
+         p.error("--camera_interval must be a positive integer")
+     if args.sam_chunk_size < 1:
+@@ -146,9 +165,15 @@ def main():
+     args = parse_args()
+     args.ckpt = os.path.abspath(args.ckpt)
+     videos = collect_videos(args.videos)
+-    check_files(args.ckpt, static_camera=args.static_camera, camera=args.camera, detector=args.detector)
+-
+-    model_cfg = args.model_cfg
++    hand_observations = None
++    if args.hand_contact_data:
++        from flowhmr.pipeline.hand_contact import load_observations
++        if len(videos) != 1:
++            sys.exit("--hand-contact-data takes observations for one video at a time")
++        hand_observations = load_observations(args.hand_contact_data, videos[0])
++    check_files(args.ckpt, static_camera=args.static_camera or args.rgb_interaction, camera=args.camera, detector=args.detector)
++
++    model_cfg = os.path.abspath(args.model_cfg) if args.model_cfg else None
+     if model_cfg is None:
+         sibling = os.path.join(os.path.dirname(args.ckpt), "config.yml")
+         model_cfg = sibling if os.path.exists(sibling) else DEFAULT_MODEL_CFG
+@@ -173,7 +198,8 @@ def main():
+         print(f"\n[{i}/{len(videos)}] {video}")
+         t0 = time.time()
+         try:
+-            out = run_video(engine, video, args, tag, variant_tag=variant_tag)
++            out = run_video(engine, video, args, tag, variant_tag=variant_tag,
++                            hand_observations=hand_observations)
+             results.append(("ok", video, out))
+             print(f"  [ok] {time.time() - t0:.1f}s -> {out}")
+         except Exception as e:  # keep going with the remaining videos
+diff --git a/tests/test_object_contacts.py b/tests/test_object_contacts.py
+new file mode 100644
+index 0000000..bd622a0
+--- /dev/null
++++ b/tests/test_object_contacts.py
+@@ -0,0 +1,56 @@
++import unittest
++
++import numpy as np
++
++from flowhmr.pipeline.hand_contact import object_contacts
++
++
++class ObjectContactsTest(unittest.TestCase):
++    def test_legacy_and_generic_anchors_and_release(self):
++        shape = (3, 2, 6)
++        anchors = np.full((*shape, 3), 2.)
++        gaps = np.full(shape, .006)
++        gaps[2] = .02
++        anchors[2] = np.nan
++        obs = {"joints": np.ones((3, 2, 23, 3)), "source_gaps": gaps}
++        legacy = object_contacts(dict(obs, chair_anchors=anchors))
++        generic = object_contacts(dict(obs, object_anchors=anchors))
++        for key in generic:
++            np.testing.assert_array_equal(generic[key], legacy[key])
++        np.testing.assert_allclose(generic["contact_weights"][:2], .5)
++        np.testing.assert_array_equal(generic["contact_weights"][2], 0)
++        self.assertTrue(np.isfinite(generic["object_anchors"]).all())
++        with self.assertRaisesRegex(ValueError, "Active contact anchors"):
++            object_contacts(dict(obs, object_anchors=anchors, contact_weights=np.ones(shape)))
++
++    def test_moving_surfaces_assignment_visibility_and_release(self):
++        # Two sampled objects with distinct local origins and orientations.
++        points = np.array([[[.1, 0, 0], [np.nan]*3], [[0, .2, 0], [0, .1, 0]]])
++        poses = np.tile(np.eye(4), (4, 2, 1, 1))
++        poses[:, 0, :3, :3] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
++        poses[:, :, 2, 3] = 2
++        poses[:, 1, 0, 3] = np.arange(4) + 1
++        sites = np.einsum("foij,oj->foi", poses[:, :, :3, :3], points[:, 0]) + poses[:, :, :3, 3]
++        hands = np.broadcast_to(sites[:, :, None], (4, 2, 23, 3)).copy()
++        hands[1, 0] = sites[1, 1]     # Left hand switches to the second object.
++        hands[2, 0, :, 2] += .1      # Left hand releases.
++        poses[3, 1] = np.nan         # Second object drops out of tracking.
++        visible = np.ones(hands.shape[:-1], dtype=bool)
++        visible[1, 1, 1:5] = False   # Right thumb has no visible target.
++        obs = dict(joints=hands, visible=visible, object_to_camera=poses, object_surface_points=points)
++        resolved = object_contacts(obs)
++        owners = resolved["contact_object_index"]
++        np.testing.assert_array_equal(owners[0, 0], 0)
++        np.testing.assert_array_equal(owners[0, 1], 1)
++        np.testing.assert_array_equal(owners[1, 0], 1)
++        self.assertEqual(owners[1, 1, 0], -1)
++        np.testing.assert_array_equal(owners[2, 0], -1)
++        np.testing.assert_array_equal(owners[3, 1], -1)
++        np.testing.assert_allclose(resolved["object_anchors"][1, 0], np.tile(sites[1, 1], (6, 1)))
++        assigned = np.zeros(owners.shape, dtype=int)
++        assigned[0, 0] = -1
++        assigned_result = object_contacts(dict(obs, contact_object_index=assigned))
++        np.testing.assert_array_equal(assigned_result["contact_weights"][0], 0)
++        np.testing.assert_array_equal(assigned_result["contact_weights"][1, 0], 0)
++        with self.assertRaisesRegex(ValueError, "number of surfaces"):
++            object_contacts(dict(obs, contact_object_index=assigned + 4))
+diff --git a/tests/test_perception_compat.py b/tests/test_perception_compat.py
+index 50b853a..0429ce4 100644
+--- a/tests/test_perception_compat.py
++++ b/tests/test_perception_compat.py
+@@ -6,15 +6,15 @@ import sys
+ from tempfile import TemporaryDirectory
+ from types import SimpleNamespace
+ import unittest
+-from unittest.mock import patch
++from unittest.mock import Mock, patch
+ 
+ import numpy as np
+ import torch
+ 
+-from flowhmr.pipeline.v2m_inference import _bbox_cache_matches
++from flowhmr.pipeline.v2m_inference import V2MInferenceEngine, _bbox_cache_matches
+ from flowhmr.utils.perception_options import CAMERA_WEIGHTS, DETECTOR_WEIGHTS
+ from flowhmr.utils import runtime_camera_backends as cameras
+-from flowhmr.utils.runtime_video_processing import VideoProcessor
++from flowhmr.utils.runtime_video_processing import TrackInfo, TrackingResult, VideoProcessor
+ import run_v2m_demo_generation as cli
+ 
+ 
+@@ -76,6 +76,92 @@ class PerceptionCompatibilityTest(unittest.TestCase):
+         self.assertTrue(_bbox_cache_matches(staged, "yolo26m", inclusive=False))
+         self.assertFalse(_bbox_cache_matches(staged, "yolo26m", inclusive=True))
+ 
++    def test_staged_detection_uses_one_scan_and_caches_exclusive_range(self):
++        track = TrackInfo(track_id=1, frames=np.array([1, 3]), length=2,
++                          bboxes=np.array([[0, 0, 2, 2], [2, 2, 4, 4]], dtype=np.float32))
++        camera = torch.arange(5 * 9).reshape(5, 3, 3).float()
++        for tracks, expected_range in (([], None), ([track], (1, 4))):
++            with self.subTest(frame_range=expected_range), TemporaryDirectory() as tmp:
++                proc = VideoProcessor()
++                engine = V2MInferenceEngine(None, proc, None, None, None, None, "cpu")
++                result = TrackingResult(tracks, total_frames=5, width=20, height=10)
++                with patch.object(proc, "detect_and_track", return_value=result) as detect, \
++                        patch.object(proc, "compute_camera_K", return_value=(camera, None)):
++                    first = engine.run_detection("clip.mp4", tmp)
++                    cached = engine.run_detection("clip.mp4", tmp)
++                detect.assert_called_once_with("clip.mp4")
++                self.assertEqual(first.get("frame_range"), expected_range)
++                self.assertEqual(cached["frame_range"], expected_range)
++                torch.testing.assert_close(first["K_all"], camera[1:4] if tracks else camera)
++                boxes = ([[0, 0, 2, 2], [1, 1, 3, 3], [2, 2, 4, 4]] if tracks
++                         else [[0, 0, 20, 10]] * 5)
++                np.testing.assert_array_equal(first["bbox_xyxy"], boxes)
++                torch.testing.assert_close(first["bbox_xyxy"], cached["bbox_xyxy"])
++
++    def test_generation_preserves_camera_and_unshifted_postprocess_input(self):
++        tokens = torch.zeros(2, 3072)
++        camera = torch.eye(4).repeat(2, 1, 1)
++        camera[1, :2, :2] = torch.tensor([[0., -1.], [1., 0.]])
++        motion = {"rot6d": torch.zeros(1, 2, 52, 6), "shapes": torch.zeros(1, 1, 16),
++                  "trans": torch.ones(1, 2, 3)}
++        pipe = Mock()
++        pipe.generate.return_value = motion
++        post = Mock()
++        post.run.return_value = motion
++        mesh = Mock(return_value={"vertices": torch.tensor([[[0., -.25, 0.]]])})
++        engine = V2MInferenceEngine(pipe, None, None, None, mesh, post, "cpu")
++        cancel = Mock()
++        with patch("flowhmr.pipeline.v2m_inference.save_fbx") as save:
++            result = engine.run_generation(tokens, "output", "clip", camera_RT=camera,
++                                           cancel_check=cancel, export_mesh=False)
++        kwargs = pipe.generate.call_args.kwargs
++        torch.testing.assert_close(kwargs["feature"]["camera_R"].reshape(2, 3, 3), camera[:, :3, :3])
++        self.assertIs(kwargs["step_callback"], cancel)
++        original, processed = save.call_args_list
++        torch.testing.assert_close(original.args[0]["trans"][..., 1], torch.full((1, 2), 1.25))
++        torch.testing.assert_close(motion["trans"], torch.ones(1, 2, 3))
++        self.assertIs(processed.args[0], motion)
++        self.assertFalse(processed.kwargs["export_mesh"])
++        self.assertEqual(result["fbx_path"], processed.kwargs["output_path"])
++
++    def test_hand_fit_precedes_first_motion_write(self):
++        from flowhmr.pipeline.v2m_inference import smplh_parameters
++
++        for use_post in (False, True):
++            with self.subTest(postprocess=use_post), TemporaryDirectory() as tmp:
++                identity = torch.tensor([1., 0., 0., 1., 0., 0.])
++                motion = {"rot6d": identity.repeat(1, 2, 52, 1), "trans": torch.ones(1, 2, 3),
++                          "shapes": torch.zeros(1, 1, 16)}
++                pipe = Mock()
++                pipe.generate.return_value = motion
++                post = Mock() if use_post else None
++                if use_post:
++                    post.run.return_value = motion
++                mesh = Mock(return_value={"vertices": torch.zeros(1, 1, 3)})
++                engine = V2MInferenceEngine(pipe, None, None, None, mesh, post, "cpu")
++                observations = {}
++                def fit(params, obs, track, model):
++                    self.assertEqual(list(Path(tmp).iterdir()), [])
++                    if use_post:
++                        post.run.assert_called_once()
++                    self.assertIs(obs, observations)
++                    self.assertEqual(track, (7, 8))
++                    self.assertIs(model, mesh)
++                    params["poses"][:, 21, 0] = .375
++                    return params
++
++                with patch("flowhmr.pipeline.hand_contact.refine_hands", side_effect=fit), \
++                     patch.dict(sys.modules, {"flowhmr.core.export.smplh2fbx": None}):
++                    result = engine.run_generation(torch.zeros(2, 3072), tmp, "clip",
++                                                   hand_observations=observations, track_range=(7, 8))
++                files = list(Path(tmp).glob("*.npz"))
++                self.assertEqual(files, [Path(result["fbx_path"]).with_suffix(".npz")])
++                with np.load(files[0]) as saved:
++                    np.testing.assert_allclose(saved["poses"][:, 21, 0], .375)
++                    np.testing.assert_allclose(smplh_parameters(result["output"], 2)["poses"], saved["poses"],
++                                               atol=1e-6)
++                torch.testing.assert_close(motion["trans"], torch.ones(1, 2, 3))
++
+     def test_cli_result_path_survives_backend_switch(self):
+         args = SimpleNamespace(overwrite=False, seed=0, cfg_scale=1, vggt_interval=8,
+                                static_camera=False, sam_chunk_size=16)
+diff --git a/tests/test_rgb_interaction.py b/tests/test_rgb_interaction.py
+new file mode 100644
+index 0000000..2b5a03a
+--- /dev/null
++++ b/tests/test_rgb_interaction.py
+@@ -0,0 +1,88 @@
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++import numpy as np
++
++from flowhmr.pipeline.rgb_interaction import _associate, _surface_evidence, _sustained_contact
++from flowhmr.pipeline.rgb_object_fusion import fuse_tracks
++from flowhmr.pipeline.rgb_object_mesh import mesh_contacts
++
++
++class RGBInteractionTest(unittest.TestCase):
++    def test_same_pixel_different_depth_and_release(self):
++        y, x = np.mgrid[:15, :15]
++        cloud = np.stack((x * .005, y * .005, np.ones_like(x)), -1)
++        mask = np.ones(x.shape, bool)
++        uv = np.full((2, 6, 3, 2), 7.)
++        probes = np.broadcast_to(cloud[7, 7], (2, 6, 3, 3)).copy()
++        probes[0, ..., 2] += .4
++        seen = np.ones(probes.shape[:-1], bool)
++        samples, _, anchors, scores = _surface_evidence(cloud, np.zeros_like(cloud), mask,
++                                                        probes, uv, seen, np.full(2, 10))
++        np.testing.assert_array_equal(scores[0], 0)
++        np.testing.assert_array_equal(scores[1], 1)
++        np.testing.assert_allclose(anchors[1], np.tile(cloud[7, 7], (6, 1)))
++        self.assertEqual(samples.shape[1], 3)
++        scores, ids = _sustained_contact(np.ones(7), np.array([0,0,-1,1,-1,2,2]))
++        np.testing.assert_array_equal(ids, [0,0,-1,-1,-1,2,2])
++        np.testing.assert_array_equal(scores, [1,1,0,0,0,1,1])
++
++    def test_mask_holes_do_not_become_object_surface(self):
++        y, x = np.mgrid[:20, :20]
++        xyz = np.stack((x * .005, y * .005, np.full_like(x, 2)), -1)
++        xyz[6:12, 7:11, 2] = 7.5
++        points = np.broadcast_to(xyz[2, 2], (2, 6, 3, 3))
++        uv = np.full((2, 6, 3, 2), 2.)
++        cloud, _, _, _ = _surface_evidence(xyz, np.zeros_like(xyz), np.ones(x.shape, bool), points, uv,
++                                           np.ones(points.shape[:-1], bool), np.full(2, 10.))
++        self.assertEqual(len(cloud), 20 * 20 - 6 * 4)
++        np.testing.assert_array_equal(cloud[:, 2], 2)
++
++    def test_instance_order_and_short_dropout(self):
++        a = np.zeros((20, 50), bool)
++        a[1:12, 2:14] = True
++        b = np.roll(a, 25, axis=1)
++        tracks = {}
++        self.assertEqual(_associate([("cup", a), ("cup", b)], tracks, 0), [0, 1])
++        self.assertEqual(_associate([("cup", b)], tracks, 1), [1])
++        self.assertEqual(_associate([("cup", b), ("cup", a)], tracks, 2), [1, 0])
++
++    def test_contact_projects_to_moving_object_mesh(self):
++        K = np.array([[100, 0, 32], [0, 100, 32], [0, 0, 1]], dtype=np.float32)
++        y, x = np.mgrid[18:46, 18:46]
++        front = np.stack(((x-32)/100, (y-32)/100, np.ones_like(x)), axis=-1).astype("f").reshape(-1, 3)
++        colors = np.full(front.shape, 128, dtype=np.uint8)
++        poses = np.tile(np.eye(4, dtype="f"), (4,1,1))
++        poses[:, 0, 3] = np.arange(4) * .01
++        surfaces = [[(5, front + pose[:3, 3], colors)] for pose in poses]
++        owners = np.full((4,2,6), -1)
++        owners[:, 1, 0] = 5
++        anchors = np.zeros((4,2,6,3), "f")
++        anchors[:, 1, 0] = poses[:, :3, 3] + [0, 0, 1.003]
++        # A falsely distant anchor remains attached to its observed point.
++        anchors[-1, 1, 0, 2] = 1.2
++        with TemporaryDirectory() as folder:
++            path = Path(folder)
++            np.savez(path / "object_poses.npz", object_to_scene=poses[None], registration_valid=np.ones((1,4), bool))
++            snapped = mesh_contacts(path, surfaces, [5], np.tile(np.eye(4), (4,1,1)), K, (64,64), owners, anchors)
++            self.assertTrue((path / "object_5_mesh.ply").is_file())
++            np.testing.assert_array_equal(snapped[:,1,0], [True,True,True,False])
++            np.testing.assert_allclose(anchors[:3,1,0,2], 1., atol=.002)
++
++    def test_fuse_track_coordinates_and_missing_pose(self):
++        rng = np.random.default_rng(43)
++        cloud = rng.uniform(-.1, .1, size=(500,3)).astype('f')
++        color = rng.integers(0, 256, size=cloud.shape, dtype=np.uint8)
++        delta = np.array([.05, .04, .01])
++        with TemporaryDirectory() as folder:
++            path = Path(folder) / "interaction_surfaces.npz"
++            np.savez(path, xyz_scene=np.vstack((cloud, cloud+delta)), rgb=np.vstack((color,color)),
++                     track_id=[7,7], frame=[4,6], offsets=[0,500,1000], start_frame=4,
++                     selected_ids=[7], scene_to_camera=np.tile(np.eye(4),(3,1,1)))
++            fuse_tracks(path)
++            with np.load(path.parent / "object_poses.npz") as out:
++                poses = out["object_to_scene"][0]
++                np.testing.assert_array_equal(out["registration_valid"][0], [True,False,True])
++                np.testing.assert_allclose(poses[2,:3,3]-poses[0,:3,3], delta, atol=.001)
++            self.assertTrue((path.parent / "object_7.ply").is_file())

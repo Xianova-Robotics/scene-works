@@ -1,0 +1,9 @@
+r="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+m="$(dirname -- "$(dirname -- "$r")")/mesh_reconstruction/mesh-creat"
+export PYTHONPATH="$r/egodeps:$r/motion_diffusion:$m/third_party/sam2:$m/third_party/MoGe"
+export PATH="$m/.venv-sam3d/bin:$PATH"
+export CUDA_VISIBLE_DEVICES=2
+export OMP_NUM_THREADS=4
+export PYTHONPATH="$r/MoGe2:$PYTHONPATH"
+export TORCH_HOME="$r/cache-ring/torch"
+export PYTHONPATH="$r/utils3d_moge:$PYTHONPATH"

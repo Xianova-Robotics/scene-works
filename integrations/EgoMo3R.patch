@@ -1,0 +1,90 @@
+diff --git a/model/loss.py b/model/loss.py
+index 14d74c2..c1afa42 100644
+--- a/model/loss.py
++++ b/model/loss.py
+@@ -77,58 +77,27 @@ def compute_flow_loss(flows: Flows, surfaces, extrinsics, intrinsics, masks, use
+     return loss.mean()
+ 
+ 
+-def compute_track_loss(tracks: Sequence[Tracks], surfaces, extrinsics, intrinsics, use_mad_filtering):
+-
++def compute_track_loss(tracks, surfaces, extrinsics, intrinsics, use_mad_filtering):
++    """Evaluate exactly the uniform triples sampled by the dense 80-frame objective."""
+     if surfaces.shape[1] > LONG_SEQUENCE_NUM_FRAMES:
+-        log_once(
+-            f"Sequence has {surfaces.shape[1]} frames (> {LONG_SEQUENCE_NUM_FRAMES}). "
+-            f"Using the sampled track loss ({TRACK_LOSS_NUM_SAMPLES} samples per track set)."
+-        )
+         return compute_track_loss_sampled(tracks, surfaces, extrinsics, intrinsics, use_mad_filtering)
+-
+-    _, _, h, w, _ = surfaces.shape
+-
+     loss_sum = 0
+     valid_sum = 0
+-    num_samples = 2000
+-    # num_samples = -1  # use all samples
+-
+-    for one_tracks in tracks:
+-        # one_tracks: Tracks
+-        _, f, _, _ = one_tracks.xy.shape
+-        s = one_tracks.start_frame
+-
+-        # xy_target: b x fs x ft x p x 2
+-        # visibility: b x fs x ft x p
+-        xy_target, visibility = compute_track_flow(
+-            surfaces[:, s : s + f],
+-            extrinsics[:, s : s + f],
+-            intrinsics[:, s : s + f],
+-            one_tracks,
++    for track in tracks:
++        _, frames, points, _ = track.xy.shape
++        window = slice(track.start_frame, track.start_frame + frames)
++        indices = torch.randint(frames * frames * points, (2000,), device=surfaces.device)
++        src = indices // (frames * points)
++        dst = indices // points % frames
++        point = indices % points
++        prediction, valid = compute_track_flow_sampled(
++            surfaces[:, window], extrinsics[:, window], intrinsics[:, window], track, src, dst, point
+         )
+-        xy_target_gt = rearrange(one_tracks.xy, "b ft p xy -> b () ft p xy")
+-
+-        loss = vector_huber_loss(xy_target, xy_target_gt)  # b x fs x ft x p
+-        loss = loss * visibility
+-
+-        # random sampling
+-        if num_samples > 0:
+-            loss = loss.view(loss.shape[0], -1)
+-            visibility = visibility.view(visibility.shape[0], -1)
+-            indices = torch.randint(0, loss.shape[-1], (num_samples,), dtype=torch.int64, device=loss.device)
+-            loss = loss[..., indices]
+-            visibility = visibility[..., indices]
+-
++        loss = vector_huber_loss(prediction, track.xy[:, dst, point]) * valid
+         if use_mad_filtering:
+-            loss, visibility = mad_filtering(loss, visibility)
+-
+-        # q = torch.quantile(loss, 0.75, dim=-1, keepdim=True)  # b x fs x ft x 1
+-        # visibility = (loss < q).float() * visibility
+-        # loss = loss * visibility
+-
++            loss, valid = mad_filtering(loss, valid)
+         loss_sum = loss_sum + loss.sum()
+-        valid_sum = valid_sum + visibility.sum()
+-
++        valid_sum = valid_sum + valid.sum()
+     return loss_sum / (valid_sum or 1)
+ 
+ 
+diff --git a/model/track_predictor.py b/model/track_predictor.py
+index 2619d41..dc56364 100644
+--- a/model/track_predictor.py
++++ b/model/track_predictor.py
+@@ -35,7 +35,7 @@ class TrackPredictor(torch.nn.Module):
+ 
+         # Initialize CoTracker model if needed
+         if name == "cotracker3":
+-            tracker = torch.hub.load("facebookresearch/co-tracker", "cotracker3_offline")
++            tracker = torch.hub.load(str(Path(torch.hub.get_dir()) / "facebookresearch_co-tracker_main"), "cotracker3_offline", source="local")
+         elif name == "cotracker":
+             tracker = torch.hub.load("facebookresearch/co-tracker:v1.0", "cotracker_w8")
+         else:
